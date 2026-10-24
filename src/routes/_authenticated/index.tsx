@@ -17,7 +17,11 @@ import { format, subMonths, startOfMonth } from "date-fns";
 import { safeFormatDate } from "@/lib/utils";
 import { useState, useMemo, useEffect } from "react";
 
-import { DEMO_MATERIALS, DEMO_FABRICATIONS, DEMO_PURCHASES } from "@/lib/demo-data";
+import { useLocationPlant } from "@/lib/location-context";
+import { useSession } from "@/hooks/useSession";
+import { useRole } from "@/hooks/useRole";
+import { parseLocationFromRemarks } from "@/routes/_authenticated/purchase";
+import { getMaterialUnitWeight } from "@/lib/material-weights";
 
 export const Route = createFileRoute("/_authenticated/")({
   head: () => ({ meta: [{ title: "Dashboard — FEMS" }] }),
@@ -176,6 +180,18 @@ function Dashboard() {
   const [pendingPOsModalOpen, setPendingPOsModalOpen] = useState(false);
   const [fulfillingPoNumber, setFulfillingPoNumber] = useState<string | null>(null);
 
+  const { user } = useSession();
+  const { data: role } = useRole(user?.id, user?.email);
+  const { locations, selectedLocationId, selectedPlantId, getUserLocations } = useLocationPlant();
+
+  const userLocations = useMemo(() => {
+    return getUserLocations(user?.email, role);
+  }, [getUserLocations, user?.email, role, locations]);
+
+  const allowedLocationIds = useMemo(() => {
+    return new Set(userLocations.map((l) => l.id));
+  }, [userLocations]);
+
   const inventory = useQuery({
     queryKey: ["inventory"],
     queryFn: async () => {
@@ -196,25 +212,15 @@ function Dashboard() {
     },
   });
 
-  const [customFabs, setCustomFabs] = useState<any[]>(() => {
-    if (typeof window === "undefined") return [];
-    try {
-      const saved = localStorage.getItem("fems_custom_fabrications_v2");
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
+  // Clear legacy local storage fabrications and purchases on mount
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.removeItem("fems_custom_fabrications_v2");
+        localStorage.removeItem("fems_custom_purchases_v2");
+      } catch {}
     }
-  });
-
-  const [customPurchases, setCustomPurchases] = useState<any[]>(() => {
-    if (typeof window === "undefined") return [];
-    try {
-      const saved = localStorage.getItem("fems_custom_purchases_v2");
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  }, []);
 
   const [poOverrides, setPoOverrides] = useState<Record<string, any>>(() => {
     if (typeof window === "undefined") return {};
@@ -235,17 +241,15 @@ function Dashboard() {
     },
   });
 
-  const inv = (inventory.data && inventory.data.length > 0)
-    ? [...inventory.data, ...DEMO_MATERIALS.filter(m => !inventory.data?.some((d: any) => (d.material_id || d.id) === (m.material_id || m.id)))]
-    : DEMO_MATERIALS;
+  const inv = inventory.data ?? [];
 
   const fabList = useMemo(() => {
-    const dbList = (fabrications.data && fabrications.data.length > 0) ? fabrications.data : DEMO_FABRICATIONS;
+    const dbList = fabrications.data ?? [];
     const seenIds = new Set<string>();
     const seenSigs = new Set<string>();
     const merged: any[] = [];
 
-    [...dbList, ...customFabs].forEach((item: any) => {
+    dbList.forEach((item: any) => {
       const id = String(item.id || "");
       const prodName = (item.products as any)?.name || item.product_name || "";
       const deptName = (item.departments as any)?.name || item.department_name || "";
@@ -255,20 +259,43 @@ function Dashboard() {
       if (id && seenIds.has(id)) return;
       if (seenSigs.has(sig)) return;
 
+      const locInfo = parseLocationFromRemarks(item.remarks, locations);
+      const locId = item.location_id || locInfo.locationId;
+      const plantId = item.plant_id || locInfo.plantId;
+
+      // Role check: operator only allowed their locations
+      if (role === "operator" && locId && !allowedLocationIds.has(locId)) return;
+      // Active location and plant filter
+      if (selectedLocationId !== "ALL" && locId && locId !== selectedLocationId) return;
+      if (selectedPlantId !== "ALL" && plantId && plantId !== selectedPlantId) return;
+
       if (id) seenIds.add(id);
       seenSigs.add(sig);
-      merged.push(item);
+      merged.push({
+        ...item,
+        location_id: locId,
+        location_name: locInfo.locationName,
+        plant_id: plantId,
+        plant_name: locInfo.plantName,
+      });
     });
 
     return merged;
-  }, [fabrications.data, customFabs]);
+  }, [fabrications.data, locations, selectedLocationId, selectedPlantId, role, allowedLocationIds]);
 
   const purList = useMemo(() => {
-    const dbData = (purchases.data && purchases.data.length > 0) ? purchases.data : [];
-    return dbData.length > 0
-      ? [...dbData, ...customPurchases]
-      : [...customPurchases, ...DEMO_PURCHASES];
-  }, [purchases.data, customPurchases]);
+    const dbData = purchases.data ?? [];
+    return dbData.filter((p: any) => {
+      const locInfo = parseLocationFromRemarks(p.remarks, locations);
+      const locId = p.location_id || locInfo.locationId;
+      const plantId = p.plant_id || locInfo.plantId;
+
+      if (role === "operator" && locId && !allowedLocationIds.has(locId)) return false;
+      if (selectedLocationId !== "ALL" && locId && locId !== selectedLocationId) return false;
+      if (selectedPlantId !== "ALL" && plantId && plantId !== selectedPlantId) return false;
+      return true;
+    });
+  }, [purchases.data, locations, selectedLocationId, selectedPlantId, role, allowedLocationIds]);
 
   // Group all purchase orders cleanly by PO Number to accurately evaluate pending POs
   const groupedPurchases = useMemo(() => {
@@ -342,24 +369,8 @@ function Dashboard() {
     }
   };
 
-  // Material weight map for fast lookup
-  const materialWeightMap = useMemo(() => {
-    const map = new Map<string, number>();
-    DEMO_MATERIALS.forEach((m) => {
-      const w = Number(m.unit_weight_kg || 0.5);
-      map.set(String(m.material_id || m.id).toLowerCase(), w);
-      if (m.code) map.set(m.code.toLowerCase(), w);
-      if (m.name) map.set(m.name.toLowerCase(), w);
-    });
-    return map;
-  }, []);
-
   const getMatWeight = (m: any): number => {
-    if (m?.unit_weight_kg && Number(m.unit_weight_kg) > 0) return Number(m.unit_weight_kg);
-    const keyId = String(m?.material_id || m?.id || "").toLowerCase();
-    const keyName = String(m?.name || m?.material_name || "").toLowerCase();
-    const keyCode = String(m?.code || "").toLowerCase();
-    return materialWeightMap.get(keyId) || materialWeightMap.get(keyName) || materialWeightMap.get(keyCode) || 0.5;
+    return getMaterialUnitWeight(m);
   };
 
   // Product approx unit weight lookup (Trolley: 25.54kg, Table: 25.08kg, Rack: 42.68kg, Stand: 15.84kg)

@@ -13,22 +13,12 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
 
-import { DEMO_MATERIALS } from "@/lib/demo-data";
 import { getMaterialUnitWeight, formatSmartWeight } from "@/lib/material-weights";
 
 export const Route = createFileRoute("/_authenticated/gap")({
   head: () => ({ meta: [{ title: "Gap Verification — FEMS" }] }),
   component: GapPage,
 });
-
-const INITIAL_DEMO_AUDIT_COUNTS: Record<string, { count: number; remark: string }> = {
-  "PLC-80": { count: 70, remark: "Unrecorded line scrap (-10 MTR)" },
-  "A1-40": { count: 410, remark: "Supplier bonus extra (+10 PCS)" },
-  "A1-80": { count: 45, remark: "Assembly floor damage (-5 PCS)" },
-  "P100": { count: 35, remark: "Physical audit deficit (-5 SET)" },
-  "PJ5": { count: 25, remark: "Handling loss (-5 SET)" },
-  "SS-PIPE": { count: 1350, remark: "Damage during transport (-50 MTR)" },
-};
 
 function GapPage() {
   const [q, setQ] = useState("");
@@ -39,9 +29,9 @@ function GapPage() {
   const [auditCounts, setAuditCounts] = useState<Record<string, { count: number; remark: string }>>(() => {
     try {
       const saved = localStorage.getItem("idms_physical_audit_counts");
-      return saved ? JSON.parse(saved) : INITIAL_DEMO_AUDIT_COUNTS;
+      return saved ? JSON.parse(saved) : {};
     } catch {
-      return INITIAL_DEMO_AUDIT_COUNTS;
+      return {};
     }
   });
 
@@ -60,7 +50,7 @@ function GapPage() {
     queryFn: async () => (await supabase.from("inventory_view").select("*").order("name")).data ?? [],
   });
 
-  const rawList = (inv.data && inv.data.length > 0) ? inv.data : DEMO_MATERIALS;
+  const rawList = inv.data ?? [];
 
   const rows = useMemo(() => {
     return rawList.map((r) => {
@@ -155,9 +145,9 @@ function GapPage() {
   };
 
   const handleResetAudits = () => {
-    setAuditCounts(INITIAL_DEMO_AUDIT_COUNTS);
+    setAuditCounts({});
     localStorage.removeItem("idms_physical_audit_counts");
-    toast.success("Reset audit counts to standard demo benchmark");
+    toast.success("Physical audit counts cleared");
   };
 
   const exportCSV = () => {

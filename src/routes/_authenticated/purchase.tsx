@@ -17,10 +17,92 @@ import { safeFormatDate } from "@/lib/utils";
 import { useSession } from "@/hooks/useSession";
 import { useRole } from "@/hooks/useRole";
 import { Badge } from "@/components/ui/badge";
-import { useLocationPlant } from "@/lib/location-context";
-import { DEMO_MATERIALS, DEMO_PURCHASES } from "@/lib/demo-data";
+import { useLocationPlant, type LocationItem } from "@/lib/location-context";
 import { extractInvoiceWithAI } from "@/lib/invoice-ai.functions";
 import { getMaterialUnitWeight, formatSmartWeight } from "@/lib/material-weights";
+
+// Helper to parse destination location and plant from structured PO remarks or legacy tags
+export function parseLocationFromRemarks(remarks: string | null | undefined, locationsList: LocationItem[] = []): {
+  locationId: string;
+  locationName: string;
+  plantId: string;
+  plantName: string;
+} {
+  const defaultLoc = locationsList[0] || { id: "loc-bhiwadi", name: "Bhiwadi", plants: [] };
+  const defaultPlant = defaultLoc.plants?.[0] || { id: "plant-bhi-ngm", name: "NGM Plant" };
+
+  if (!remarks) {
+    return {
+      locationId: defaultLoc.id,
+      locationName: defaultLoc.name,
+      plantId: defaultPlant.id,
+      plantName: defaultPlant.name,
+    };
+  }
+
+  // 1. Structured tag format: [LOC:loc-id|PLANT:plant-id|LocName - PlantName]
+  const tagMatch = remarks.match(/\[LOC:([^|]+)\|PLANT:([^|]+)\|(.*?)\]/i);
+  if (tagMatch) {
+    const locId = tagMatch[1].trim();
+    const plantId = tagMatch[2].trim();
+    const locObj = locationsList.find((l) => l.id === locId);
+    const plantObj = locObj?.plants?.find((p) => p.id === plantId);
+    const parts = tagMatch[3].split("-");
+    return {
+      locationId: locId,
+      locationName: locObj?.name || parts[0]?.trim() || defaultLoc.name,
+      plantId: plantId,
+      plantName: plantObj?.name || parts[1]?.trim() || defaultPlant.name,
+    };
+  }
+
+  // 2. Bracket name format: [Location - Plant]
+  const bracketMatch = remarks.match(/^\[(.*?)\s*-\s*(.*?)\]/);
+  if (bracketMatch) {
+    const rawLoc = bracketMatch[1].trim().toLowerCase();
+    const rawPlant = bracketMatch[2].trim().toLowerCase();
+
+    const matchedLoc = locationsList.find(
+      (l) => l.name.toLowerCase().includes(rawLoc) || rawLoc.includes(l.name.toLowerCase()) || (l.code && rawLoc.includes(l.code.toLowerCase()))
+    ) || defaultLoc;
+
+    const matchedPlant = matchedLoc.plants?.find(
+      (p) => p.name.toLowerCase().includes(rawPlant) || rawPlant.includes(p.name.toLowerCase()) || (p.code && rawPlant.includes(p.code.toLowerCase()))
+    ) || matchedLoc.plants?.[0] || defaultPlant;
+
+    return {
+      locationId: matchedLoc.id,
+      locationName: matchedLoc.name,
+      plantId: matchedPlant.id,
+      plantName: matchedPlant.name,
+    };
+  }
+
+  // 3. Match any mentioned location or plant in remarks
+  const remLower = remarks.toLowerCase();
+  for (const loc of locationsList) {
+    if (remLower.includes(loc.name.toLowerCase()) || (loc.code && remLower.includes(loc.code.toLowerCase()))) {
+      for (const p of loc.plants || []) {
+        if (remLower.includes(p.name.toLowerCase()) || (p.code && remLower.includes(p.code.toLowerCase()))) {
+          return { locationId: loc.id, locationName: loc.name, plantId: p.id, plantName: p.name };
+        }
+      }
+      return {
+        locationId: loc.id,
+        locationName: loc.name,
+        plantId: loc.plants?.[0]?.id || defaultPlant.id,
+        plantName: loc.plants?.[0]?.name || defaultPlant.name,
+      };
+    }
+  }
+
+  return {
+    locationId: defaultLoc.id,
+    locationName: defaultLoc.name,
+    plantId: defaultPlant.id,
+    plantName: defaultPlant.name,
+  };
+}
 
 export const Route = createFileRoute("/_authenticated/purchase")({
   head: () => ({ meta: [{ title: "Purchase — FEMS" }] }),
@@ -507,29 +589,66 @@ function PurchasePage() {
     return getUserPlants(aiLocationId, user?.email, role);
   }, [getUserPlants, aiLocationId, user?.email, role, locations]);
 
-  const materialsQuery = useQuery({ queryKey: ["materials"], queryFn: async () => (await supabase.from("materials").select("*").eq("active", true).order("name")).data ?? [] });
-  const summaryQuery = useQuery({
-    queryKey: ["po-summary"],
-    queryFn: async () => (await supabase.from("po_summary_view").select("*").order("po_date", { ascending: false })).data ?? [],
+  const materialsQuery = useQuery({
+    queryKey: ["materials"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("materials").select("*").eq("active", true).order("name");
+      if (error) throw error;
+      return data ?? [];
+    },
   });
+
+  const materialsList = materialsQuery.data ?? [];
+
+  // Query Purchase Orders directly from Supabase with joined Materials and Invoices
+  const poQuery = useQuery({
+    queryKey: ["purchase_orders_full"],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("purchase_orders")
+        .select(`
+          id,
+          po_date,
+          po_number,
+          supplier_name,
+          material_id,
+          po_quantity,
+          remarks,
+          created_at,
+          created_by,
+          materials (
+            id,
+            name,
+            code,
+            uom
+          ),
+          purchase_invoices (
+            id,
+            invoice_date,
+            invoice_number,
+            received_quantity,
+            remarks
+          )
+        `)
+        .order("po_date", { ascending: false });
+      if (error) throw error;
+      return data ?? [];
+    },
+  });
+
   const invoices = useQuery({
     queryKey: ["invoices"],
     queryFn: async () => (await supabase.from("purchase_invoices").select("*").order("invoice_date", { ascending: false })).data ?? [],
   });
 
-  const materialsList = (materialsQuery.data && materialsQuery.data.length > 0) ? materialsQuery.data : DEMO_MATERIALS;
-  
-  // Custom local state for dynamic multi-material PO imports with persistence
-  const [customPurchases, setCustomPurchases] = useState<any[]>(() => {
-    if (typeof window === "undefined") return [];
-    try {
-      const saved = localStorage.getItem("fems_custom_purchases_v2");
-      if (saved) return JSON.parse(saved);
-    } catch (e) {
-      console.warn("Failed to load custom purchases", e);
+  // Clear legacy local storage purchases on mount to eliminate any lingering demo data
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.removeItem("fems_custom_purchases_v2");
+      } catch {}
     }
-    return [];
-  });
+  }, []);
 
   const [poOverrides, setPoOverrides] = useState<Record<string, any>>(() => {
     if (typeof window === "undefined") return {};
@@ -542,79 +661,29 @@ function PurchasePage() {
     return {};
   });
 
-  const saveCustomPurchases = (list: any[]) => {
-    setCustomPurchases(list);
-    if (typeof window !== "undefined") {
-      localStorage.setItem("fems_custom_purchases_v2", JSON.stringify(list));
-    }
-  };
-
-  const rawPurchases = useMemo(() => {
-    const dbData = summaryQuery.data ?? [];
-    const seenKeys = new Set<string>();
-    const merged: any[] = [];
-
-    // 1. Add all Supabase DB records with clean normalized PO number
-    dbData.forEach((p: any, idx: number) => {
-      const cleanPoNum = (p.po_number || "").replace(/#\d+$/, "");
-      const uniqueKey = p.id ? `db_${p.id}` : `db_${cleanPoNum}_${p.material_id || p.material_name}_${p.po_quantity}_${idx}`;
-      if (!seenKeys.has(uniqueKey)) {
-        seenKeys.add(uniqueKey);
-        merged.push({ ...p, po_number: cleanPoNum });
-      }
-    });
-
-    // 2. Append local custom purchases if not already in DB
-    customPurchases.forEach((p: any, idx: number) => {
-      const cleanPoNum = (p.po_number || "").replace(/#\d+$/, "");
-      const uniqueKey = p.id ? `local_${p.id}` : `local_${cleanPoNum}_${p.material_id || p.material_name}_${p.po_quantity}_${idx}`;
-      const existsInDb = dbData.some((dp: any) =>
-        (dp.id && p.id && dp.id === p.id) ||
-        (((dp.po_number || "").replace(/#\d+$/, "") === cleanPoNum) &&
-         (dp.material_id === p.material_id || dp.material_name === p.material_name) &&
-         Number(dp.po_quantity) === Number(p.po_quantity))
-      );
-      if (!existsInDb && !seenKeys.has(uniqueKey)) {
-        seenKeys.add(uniqueKey);
-        merged.push({ ...p, po_number: cleanPoNum });
-      }
-    });
-
-    // 3. Fallback demo data if empty
-    if (merged.length === 0) {
-      return DEMO_PURCHASES;
-    }
-
-    return merged;
-  }, [summaryQuery.data, customPurchases]);
-
-  // Group Multi-material POs by PO Number & Supplier
+  // Group Multi-material PO items by PO Number from real database records
   const groupedPOs = useMemo(() => {
+    const dbRows = poQuery.data ?? [];
     const map = new Map<string, any>();
-    rawPurchases.forEach((p: any) => {
-      const cleanPo = (p.po_number || p.po_id || p.id || "").replace(/#\d+$/, "");
-      const key = cleanPo;
-      if (!map.has(key)) {
-        let locName = p.location_name;
-        let plantName = p.plant_name;
-        if (!locName && p.remarks && p.remarks.startsWith("[")) {
-          const locMatch = p.remarks.match(/^\[(.*?)\s*-\s*(.*?)\]/);
-          if (locMatch) {
-            locName = locMatch[1];
-            plantName = locMatch[2];
-          }
-        }
 
-        map.set(key, {
-          id: p.id || p.po_id,
+    dbRows.forEach((p: any) => {
+      const cleanPo = (p.po_number || p.id || "").replace(/#\d+$/, "").trim();
+      if (!cleanPo) return;
+
+      if (!map.has(cleanPo)) {
+        const locInfo = parseLocationFromRemarks(p.remarks, locations);
+
+        map.set(cleanPo, {
+          id: p.id,
           po_number: cleanPo,
           po_date: p.po_date,
           supplier_name: p.supplier_name,
-          location_id: p.location_id,
-          location_name: locName,
-          plant_id: p.plant_id,
-          plant_name: plantName,
+          location_id: locInfo.locationId,
+          location_name: locInfo.locationName,
+          plant_id: locInfo.plantId,
+          plant_name: locInfo.plantName,
           remarks: p.remarks,
+          created_by: p.created_by,
           items: [],
           totalOrderedQty: 0,
           totalReceivedQty: 0,
@@ -624,23 +693,28 @@ function PurchasePage() {
           totalPendingWeightKg: 0,
         });
       }
-      const group = map.get(key);
-      const isOverridden = !!poOverrides[key]?.fulfilled;
+
+      const group = map.get(cleanPo);
+      const isOverridden = !!poOverrides[cleanPo]?.fulfilled;
       const ordered = Number(p.po_quantity || 0);
-      const rawRec = isOverridden ? ordered : Number(p.received_quantity || 0);
-      const received = Math.min(ordered, Math.max(0, rawRec));
+
+      // Sum actual receipts from database purchase_invoices
+      const itemInvoices = Array.isArray(p.purchase_invoices) ? p.purchase_invoices : [];
+      const dbReceived = itemInvoices.reduce((s: number, inv: any) => s + Number(inv.received_quantity || 0), 0);
+      const received = isOverridden ? ordered : Math.min(ordered, Math.max(0, dbReceived));
       const pending = isOverridden ? 0 : Math.max(0, ordered - received);
 
-      const mat = materialsList.find((m: any) => (m.material_id || m.id) === p.material_id);
-      const matName = p.material_name || mat?.name || "Raw Material";
-      const matUom = p.uom || mat?.uom || "PCS";
+      const mat = p.materials || materialsList.find((m: any) => m.id === p.material_id);
+      const matName = mat?.name || "Raw Material";
+      const matUom = mat?.uom || "PCS";
       const unitWeight = getMaterialUnitWeight(mat || p);
       const orderedWeight = ordered * unitWeight;
       const receivedWeight = received * unitWeight;
       const pendingWeight = pending * unitWeight;
 
       group.items.push({
-        id: p.id || p.po_id || `${key}_mat_${group.items.length}`,
+        id: p.id,
+        po_id: p.id,
         material_id: p.material_id,
         material_name: matName,
         uom: matUom,
@@ -651,6 +725,7 @@ function PurchasePage() {
         ordered_weight_kg: orderedWeight,
         received_weight_kg: receivedWeight,
         pending_weight_kg: pendingWeight,
+        purchase_invoices: itemInvoices,
       });
 
       group.totalOrderedQty += ordered;
@@ -662,7 +737,7 @@ function PurchasePage() {
     });
 
     return Array.from(map.values());
-  }, [rawPurchases, materialsList, poOverrides]);
+  }, [poQuery.data, materialsList, locations, poOverrides]);
 
   const [openPO, setOpenPO] = useState(false);
   const [selectedPOView, setSelectedPOView] = useState<any | null>(null);
@@ -717,7 +792,7 @@ function PurchasePage() {
       if (selectedLocationId !== "ALL" && userLocations.some((l) => l.id === selectedLocationId)) {
         setPoLocationId(selectedLocationId);
         const loc = locations.find((l) => l.id === selectedLocationId);
-        if (selectedPlantId !== "ALL" && loc?.plants.some((p) => p.id === selectedPlantId)) {
+        if (selectedPlantId !== "ALL" && loc?.plants?.some((p) => p.id === selectedPlantId)) {
           setPoPlantId(selectedPlantId);
         } else {
           const plants = getUserPlants(selectedLocationId, user?.email, role);
@@ -731,32 +806,55 @@ function PurchasePage() {
     }
   }, [openPO, selectedLocationId, selectedPlantId, userLocations, locations, user?.email, role, getUserPlants]);
 
+  const allowedLocationIds = useMemo(() => {
+    return new Set(userLocations.map((l) => l.id));
+  }, [userLocations]);
+
+  // Location-wise, Plant-wise & Role-wise Filtering
   const filteredGroupedPOs = useMemo(() => {
-    let list = groupedPOs;
-    if (statusFilter === "pending") {
-      list = list.filter((g: any) => g.totalPendingQty > 0);
-    } else if (statusFilter === "received") {
-      list = list.filter((g: any) => g.totalPendingQty <= 0);
-    }
-    if (selectedLocationId !== "ALL") {
-      list = list.filter((g: any) => !g.location_id || g.location_id === selectedLocationId);
-    }
-    if (selectedPlantId !== "ALL") {
-      list = list.filter((g: any) => !g.plant_id || g.plant_id === selectedPlantId);
-    }
-    if (!searchTerm.trim()) return list;
-    const q = searchTerm.toLowerCase();
-    return list.filter((g: any) => {
-      const poNum = (g.po_number || "").toLowerCase();
-      const sup = (g.supplier_name || "").toLowerCase();
-      const date = (g.po_date || "").toLowerCase();
-      const locStr = (g.location_name || "") + " " + (g.plant_name || "");
-      const itemsMatch = g.items.some((i: any) =>
-        (i.material_name || "").toLowerCase().includes(q)
-      );
-      return poNum.includes(q) || sup.includes(q) || date.includes(q) || locStr.toLowerCase().includes(q) || itemsMatch;
+    return groupedPOs.filter((g: any) => {
+      // 1. Role-wise enforcement:
+      // If user is operator, restrict strictly to their assigned locations
+      if (role === "operator" && allowedLocationIds.size > 0 && g.location_id && !allowedLocationIds.has(g.location_id)) {
+        return false;
+      }
+
+      // 2. Active Location Filter from top header
+      if (selectedLocationId !== "ALL" && g.location_id !== selectedLocationId) {
+        return false;
+      }
+
+      // 3. Active Plant Filter from top header
+      if (selectedPlantId !== "ALL" && g.plant_id !== selectedPlantId) {
+        return false;
+      }
+
+      // 4. Status Filter
+      if (statusFilter === "pending" && g.totalPendingQty <= 0) {
+        return false;
+      }
+      if (statusFilter === "received" && g.totalPendingQty > 0) {
+        return false;
+      }
+
+      // 5. Search Filter
+      if (searchTerm.trim()) {
+        const q = searchTerm.toLowerCase();
+        const poNum = (g.po_number || "").toLowerCase();
+        const sup = (g.supplier_name || "").toLowerCase();
+        const date = (g.po_date || "").toLowerCase();
+        const locStr = `${g.location_name || ""} ${g.plant_name || ""}`.toLowerCase();
+        const itemsMatch = g.items.some((i: any) =>
+          (i.material_name || "").toLowerCase().includes(q)
+        );
+        if (!poNum.includes(q) && !sup.includes(q) && !date.includes(q) && !locStr.includes(q) && !itemsMatch) {
+          return false;
+        }
+      }
+
+      return true;
     });
-  }, [groupedPOs, statusFilter, searchTerm, selectedLocationId, selectedPlantId]);
+  }, [groupedPOs, role, allowedLocationIds, selectedLocationId, selectedPlantId, statusFilter, searchTerm]);
 
   // Multi-material items list state for New PO modal
   const [multiPoRows, setMultiPoRows] = useState<MultiMaterialRow[]>([
@@ -796,98 +894,83 @@ function PurchasePage() {
     }
   }, [aiUploadOpen, checkLocalServer]);
 
-  // Save Multi-Material PO
+  // Save Multi-Material PO directly to Supabase
   const savePO = useMutation({
     mutationFn: async () => {
       if (!poNumber || !supplier) throw new Error("PO Number and Supplier are required");
-      const validRows = multiPoRows.filter(r => r.material_id && Number(r.po_quantity) > 0);
+      const validRows = multiPoRows.filter((r) => r.material_id && Number(r.po_quantity) > 0);
       if (validRows.length === 0) throw new Error("Please add at least 1 valid material item with quantity");
 
       // Check for duplicate materials
-      const chosenMatIds = validRows.map(r => r.material_id);
+      const chosenMatIds = validRows.map((r) => r.material_id);
       if (new Set(chosenMatIds).size < chosenMatIds.length) {
         throw new Error("Duplicate materials detected in Purchase Order. Each material can only be added once.");
       }
 
       const chosenLoc = locations.find((l) => l.id === poLocationId);
       const chosenPlant = chosenLoc?.plants.find((p) => p.id === poPlantId);
-      const locPrefix = chosenLoc ? `[${chosenLoc.name} - ${chosenPlant?.name || 'Plant'}] ` : '';
+      // Structured tag format for reliable location & plant persistence
+      const locTag = chosenLoc
+        ? `[LOC:${chosenLoc.id}|PLANT:${chosenPlant?.id || ""}|${chosenLoc.name} - ${chosenPlant?.name || "Plant"}] `
+        : "";
+      const fullRemarks = `${locTag}${poRemarks ? poRemarks.trim() : ""}`.trim();
 
-      const createdItems: any[] = [];
       const basePoNum = poNumber.trim();
 
       for (let idx = 0; idx < validRows.length; idx++) {
         const row = validRows[idx];
-        const mat = materialsList.find((m: any) => (m.material_id || m.id) === row.material_id);
         const dbPoNum = idx === 0 ? basePoNum : `${basePoNum}#${idx + 1}`;
-        let poId = `po-manual-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`;
-        
         let dbMatId = row.material_id;
+
+        // Verify material id against database materials
         const isMatUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(dbMatId);
-        if (!isMatUUID && materialsQuery.data && materialsQuery.data.length > 0) {
-          const match = materialsQuery.data.find((m: any) =>
-            m.name.toLowerCase() === mat?.name?.toLowerCase() ||
-            (m.code && mat?.code && m.code.toLowerCase() === mat.code.toLowerCase())
+        if (!isMatUUID && materialsList.length > 0) {
+          const match = materialsList.find((m: any) =>
+            m.id === dbMatId ||
+            m.name.toLowerCase() === row.material_id.toLowerCase() ||
+            (m.code && m.code.toLowerCase() === row.material_id.toLowerCase())
           );
           if (match) dbMatId = match.id;
         }
 
-        try {
-          if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(dbMatId)) {
-            let { data: po, error: poErr } = await supabase.from("purchase_orders").insert({
-              po_date: poDate,
-              po_number: basePoNum,
-              supplier_name: supplier,
-              material_id: dbMatId,
-              po_quantity: Number(row.po_quantity),
-              remarks: locPrefix + (poRemarks || ""),
-              created_by: user?.id ?? null,
-            }).select().single();
-
-            // If unique constraint violation on basePoNum, insert with item suffix dbPoNum
-            if (poErr && (poErr.message?.includes("duplicate") || poErr.message?.includes("unique") || (poErr as any).code === "23505")) {
-              const retryRes = await supabase.from("purchase_orders").insert({
-                po_date: poDate,
-                po_number: dbPoNum,
-                supplier_name: supplier,
-                material_id: dbMatId,
-                po_quantity: Number(row.po_quantity),
-                remarks: locPrefix + (poRemarks || ""),
-                created_by: user?.id ?? null,
-              }).select().single();
-              po = retryRes.data;
-            }
-            if (po) poId = po.id;
-          }
-        } catch (e) {
-          console.warn("PO DB insert error, saving locally", e);
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(dbMatId)) {
+          throw new Error(`Invalid material selected for row ${idx + 1}. Please select an active database material.`);
         }
 
-        createdItems.push({
-          po_id: poId,
-          id: poId,
+        let { error: poErr } = await supabase.from("purchase_orders").insert({
           po_date: poDate,
           po_number: basePoNum,
-          supplier_name: supplier,
-          location_id: poLocationId,
-          location_name: chosenLoc?.name || "Factory Location",
-          plant_id: poPlantId,
-          plant_name: chosenPlant?.name || "Receiving Unit",
-          material_id: row.material_id,
-          material_name: mat?.name || "Material",
-          uom: mat?.uom || "PCS",
+          supplier_name: supplier.trim(),
+          material_id: dbMatId,
           po_quantity: Number(row.po_quantity),
-          received_quantity: 0,
-          pending_quantity: Number(row.po_quantity),
-          remarks: poRemarks || null,
+          remarks: fullRemarks || null,
+          created_by: user?.id ?? null,
         });
-      }
 
-      saveCustomPurchases([...createdItems, ...customPurchases]);
+        // If unique constraint violation on basePoNum, insert with item suffix dbPoNum
+        if (poErr && (poErr.message?.includes("duplicate") || poErr.message?.includes("unique") || (poErr as any).code === "23505")) {
+          const retryRes = await supabase.from("purchase_orders").insert({
+            po_date: poDate,
+            po_number: dbPoNum,
+            supplier_name: supplier.trim(),
+            material_id: dbMatId,
+            po_quantity: Number(row.po_quantity),
+            remarks: fullRemarks || null,
+            created_by: user?.id ?? null,
+          });
+          poErr = retryRes.error;
+        }
+
+        if (poErr) {
+          throw new Error(`Failed to save Purchase Order ${dbPoNum}: ${poErr.message}`);
+        }
+      }
     },
     onSuccess: () => {
-      toast.success(`Purchase Order ${poNumber} with ${multiPoRows.length} material items created!`);
-      qc.invalidateQueries();
+      toast.success(`Purchase Order ${poNumber} with ${multiPoRows.length} material items saved to database!`);
+      qc.invalidateQueries({ queryKey: ["purchase_orders_full"] });
+      qc.invalidateQueries({ queryKey: ["po-summary"] });
+      qc.invalidateQueries({ queryKey: ["inventory"] });
       setOpenPO(false);
       setPoNumber("");
       setSupplier("");
@@ -895,6 +978,59 @@ function PurchasePage() {
       setMultiPoRows([{ material_id: "", po_quantity: "" }]);
     },
     onError: (e: Error) => toast.error(e.message),
+  });
+
+  // Delete PO mutation (for IT Admin)
+  const deletePO = useMutation({
+    mutationFn: async (poNumToDelete: string) => {
+      const cleanPo = poNumToDelete.trim();
+      const { data: posToDelete, error: findErr } = await supabase
+        .from("purchase_orders")
+        .select("id, po_number")
+        .or(`po_number.eq.${cleanPo},po_number.like.${cleanPo}#%`);
+
+      if (findErr) throw findErr;
+      if (!posToDelete || posToDelete.length === 0) {
+        throw new Error("No database records found for PO " + cleanPo);
+      }
+
+      const poIds = posToDelete.map((p) => p.id);
+
+      // 1. Delete linked invoice receipts
+      const { error: invErr } = await supabase
+        .from("purchase_invoices")
+        .delete()
+        .in("po_id", poIds);
+
+      if (invErr) {
+        console.warn("Notice deleting linked invoices:", invErr);
+      }
+
+      // 2. Delete purchase orders
+      const { error: delErr } = await supabase
+        .from("purchase_orders")
+        .delete()
+        .in("id", poIds);
+
+      if (delErr) throw delErr;
+
+      // Clean local override if any
+      if (poOverrides[cleanPo]) {
+        const next = { ...poOverrides };
+        delete next[cleanPo];
+        setPoOverrides(next);
+        if (typeof window !== "undefined") {
+          localStorage.setItem("fems_po_overrides_v2", JSON.stringify(next));
+        }
+      }
+    },
+    onSuccess: (_, poNum) => {
+      toast.success(`Purchase Order ${poNum} deleted successfully.`);
+      qc.invalidateQueries({ queryKey: ["purchase_orders_full"] });
+      qc.invalidateQueries({ queryKey: ["po-summary"] });
+      qc.invalidateQueries({ queryKey: ["inventory"] });
+    },
+    onError: (e: Error) => toast.error(`Failed to delete PO: ${e.message}`),
   });
 
   // Invoice dialog & Active selected PO item for receiving
@@ -925,43 +1061,30 @@ function PurchasePage() {
         throw new Error(`Cannot receive more than pending ordered quantity (${maxReceivable.toLocaleString()} ${selectedInvItem.uom})`);
       }
 
-      // Only insert to Supabase if invOpen is a valid UUID
       const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(invOpen);
-      if (isUUID) {
-        try {
-          const { error } = await supabase.from("purchase_invoices").insert({
-            po_id: invOpen,
-            invoice_date: invDate,
-            invoice_number: invNumber.trim(),
-            received_quantity: qtyNum,
-            remarks: invRemarks || null,
-            created_by: user?.id ?? null,
-          });
-          if (error) {
-            console.warn("Supabase Invoice insert notice:", error);
-          }
-        } catch (e) {
-          console.warn("DB Invoice error, saving locally", e);
-        }
+      if (!isUUID) {
+        throw new Error("Invalid Purchase Order record ID. Please select a valid database item.");
       }
 
-      // Update custom local purchases if present
-      const updated = customPurchases.map((p) => {
-        if (p.id === invOpen || p.po_id === invOpen) {
-          const newRec = Math.min(p.po_quantity, (p.received_quantity || 0) + qtyNum);
-          return {
-            ...p,
-            received_quantity: newRec,
-            pending_quantity: Math.max(0, p.po_quantity - newRec),
-          };
-        }
-        return p;
+      const { error } = await supabase.from("purchase_invoices").insert({
+        po_id: invOpen,
+        invoice_date: invDate,
+        invoice_number: invNumber.trim(),
+        received_quantity: qtyNum,
+        remarks: invRemarks ? invRemarks.trim() : null,
+        created_by: user?.id ?? null,
       });
-      saveCustomPurchases(updated);
+
+      if (error) {
+        throw new Error(`Failed to save invoice receipt: ${error.message}`);
+      }
     },
     onSuccess: () => {
-      toast.success("Invoice recorded. Inventory stock updated.");
-      qc.invalidateQueries();
+      toast.success("Invoice recorded in database. Inventory stock updated.");
+      qc.invalidateQueries({ queryKey: ["purchase_orders_full"] });
+      qc.invalidateQueries({ queryKey: ["po-summary"] });
+      qc.invalidateQueries({ queryKey: ["invoices"] });
+      qc.invalidateQueries({ queryKey: ["inventory"] });
       setInvOpen(null); setInvNumber(""); setInvQty(""); setInvRemarks("");
     },
     onError: (e: Error) => toast.error(e.message),
@@ -975,42 +1098,27 @@ function PurchasePage() {
       const nowStr = format(new Date(), "yyyy-MM-dd");
       const invNum = `REC-${format(new Date(), "yyyyMMdd")}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-      // 1. Insert invoices for any UUID items in Supabase
-      for (const item of group.items) {
-        if (item.pending_quantity > 0) {
-          const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(item.id);
-          if (isUUID) {
-            try {
-              await supabase.from("purchase_invoices").insert({
-                po_id: item.id,
-                invoice_date: nowStr,
-                invoice_number: invNum,
-                received_quantity: item.pending_quantity,
-                remarks: "Quick Full Delivery Receipt",
-                created_by: user?.id ?? null,
-              });
-            } catch (e) {
-              console.warn("DB quick invoice insert error:", e);
-            }
-          }
-        }
+      // Insert invoices for each pending item in Supabase
+      const insertPromises = group.items
+        .filter((item: any) => item.pending_quantity > 0)
+        .map((item: any) => {
+          return supabase.from("purchase_invoices").insert({
+            po_id: item.id,
+            invoice_date: nowStr,
+            invoice_number: invNum,
+            received_quantity: item.pending_quantity,
+            remarks: "Quick Full Delivery Receipt",
+            created_by: user?.id ?? null,
+          });
+        });
+
+      const results = await Promise.all(insertPromises);
+      const errors = results.filter((r) => r.error);
+      if (errors.length > 0) {
+        throw new Error(`Error fulfilling some items: ${errors[0].error?.message}`);
       }
 
-      // 2. Update custom local purchases if present
-      const updatedCustom = customPurchases.map((p: any) => {
-        const cleanPo = (p.po_number || p.po_id || p.id || "").replace(/#\d+$/, "");
-        if (cleanPo === group.po_number) {
-          return {
-            ...p,
-            received_quantity: p.po_quantity,
-            pending_quantity: 0,
-          };
-        }
-        return p;
-      });
-      saveCustomPurchases(updatedCustom);
-
-      // 3. Save fulfillment override in localStorage
+      // Save fulfillment override in localStorage
       const newOverrides = { ...poOverrides, [group.po_number]: { fulfilled: true, date: nowStr } };
       setPoOverrides(newOverrides);
       if (typeof window !== "undefined") {
@@ -1018,6 +1126,7 @@ function PurchasePage() {
       }
 
       toast.success(`PO #${group.po_number} marked as fully received! Stock updated in inventory.`);
+      qc.invalidateQueries({ queryKey: ["purchase_orders_full"] });
       qc.invalidateQueries({ queryKey: ["po-summary"] });
       qc.invalidateQueries({ queryKey: ["invoices"] });
       qc.invalidateQueries({ queryKey: ["inventory"] });
@@ -1035,34 +1144,17 @@ function PurchasePage() {
     try {
       const nowStr = format(new Date(), "yyyy-MM-dd");
       const invNum = `REC-${format(new Date(), "yyyyMMdd")}-${Math.floor(1000 + Math.random() * 9000)}`;
-      const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(item.id);
 
-      if (isUUID) {
-        try {
-          await supabase.from("purchase_invoices").insert({
-            po_id: item.id,
-            invoice_date: nowStr,
-            invoice_number: invNum,
-            received_quantity: item.pending_quantity,
-            remarks: `Received ${item.material_name}`,
-            created_by: user?.id ?? null,
-          });
-        } catch (e) {
-          console.warn("DB item receive error:", e);
-        }
-      }
-
-      const updatedCustom = customPurchases.map((p: any) => {
-        if (p.id === item.id || p.po_id === item.id) {
-          return {
-            ...p,
-            received_quantity: p.po_quantity,
-            pending_quantity: 0,
-          };
-        }
-        return p;
+      const { error } = await supabase.from("purchase_invoices").insert({
+        po_id: item.id,
+        invoice_date: nowStr,
+        invoice_number: invNum,
+        received_quantity: item.pending_quantity,
+        remarks: `Received ${item.material_name}`,
+        created_by: user?.id ?? null,
       });
-      saveCustomPurchases(updatedCustom);
+
+      if (error) throw error;
 
       const otherPending = group.items.filter((i: any) => i.id !== item.id && i.pending_quantity > 0);
       if (otherPending.length === 0) {
@@ -1074,6 +1166,7 @@ function PurchasePage() {
       }
 
       toast.success(`Received ${item.pending_quantity} ${item.uom} of ${item.material_name}`);
+      qc.invalidateQueries({ queryKey: ["purchase_orders_full"] });
       qc.invalidateQueries({ queryKey: ["po-summary"] });
       qc.invalidateQueries({ queryKey: ["invoices"] });
       qc.invalidateQueries({ queryKey: ["inventory"] });
@@ -1180,105 +1273,84 @@ function PurchasePage() {
     }
   };
 
-  // Auto-Import Extracted Invoice into Database (Supports All Multi-line items in 1 PO with Persistent Storage & Location Assignment)
+  // Auto-Import Extracted Invoice into Database directly
   const importExtractedInvoice = useMutation({
     mutationFn: async (data: ExtractedInvoice) => {
       if (!data.items || data.items.length === 0) throw new Error("No extracted line items to import");
 
       const chosenLoc = locations.find((l) => l.id === aiLocationId);
       const chosenPlant = chosenLoc?.plants.find((p) => p.id === aiPlantId);
-      const locPrefix = chosenLoc ? `[${chosenLoc.name} - ${chosenPlant?.name || 'Plant'}] ` : '';
+      const locTag = chosenLoc
+        ? `[LOC:${chosenLoc.id}|PLANT:${chosenPlant?.id || ""}|${chosenLoc.name} - ${chosenPlant?.name || "Plant"}] `
+        : "";
 
-      const createdItems: any[] = [];
       const basePoNum = (data.poNumber || `PO-${Date.now().toString().slice(-6)}`).trim();
 
       for (let idx = 0; idx < data.items.length; idx++) {
         const item = data.items[idx];
-        const matId = item.matchedMaterialId || (materialsList[0] as any)?.material_id || (materialsList[0] as any)?.id;
-        const mat = materialsList.find((m: any) => (m.material_id || m.id) === matId) || materialsList[0];
+        let dbMatId = item.matchedMaterialId || (materialsList[0] as any)?.id;
 
-        let dbMatId = matId;
         const isMatUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(dbMatId);
-        if (!isMatUUID && materialsQuery.data && materialsQuery.data.length > 0) {
-          const match = materialsQuery.data.find((m: any) =>
-            m.name.toLowerCase() === mat?.name?.toLowerCase() ||
-            (m.code && mat?.code && m.code.toLowerCase() === mat.code.toLowerCase())
+        if (!isMatUUID && materialsList.length > 0) {
+          const match = materialsList.find((m: any) =>
+            m.name.toLowerCase() === item.rawName.toLowerCase() ||
+            (m.code && item.rawName.toLowerCase().includes(m.code.toLowerCase()))
           );
           if (match) dbMatId = match.id;
+          else dbMatId = materialsList[0].id;
         }
 
-        let po: any = null;
         const dbPoNum = idx === 0 ? basePoNum : `${basePoNum}#${idx + 1}`;
+        const poRemarksText = `${locTag}Auto-extracted multi-item from PDF Invoice #${data.invoiceNo}`;
 
-        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(dbMatId)) {
-          try {
-            let { data: createdPo, error: poErr } = await supabase.from("purchase_orders").insert({
-              po_date: data.invoiceDate,
-              po_number: basePoNum,
-              supplier_name: data.supplierName,
-              material_id: dbMatId,
-              po_quantity: item.quantity,
-              remarks: `${locPrefix}Auto-extracted multi-item from PDF Invoice #${data.invoiceNo}`,
-              created_by: user?.id ?? null,
-            }).select().single();
-
-            // If unique constraint violation on basePoNum, insert with item suffix dbPoNum
-            if (poErr && (poErr.message?.includes("duplicate") || poErr.message?.includes("unique") || (poErr as any).code === "23505")) {
-              const retryRes = await supabase.from("purchase_orders").insert({
-                po_date: data.invoiceDate,
-                po_number: dbPoNum,
-                supplier_name: data.supplierName,
-                material_id: dbMatId,
-                po_quantity: item.quantity,
-                remarks: `${locPrefix}Auto-extracted multi-item from PDF Invoice #${data.invoiceNo}`,
-                created_by: user?.id ?? null,
-              }).select().single();
-              createdPo = retryRes.data;
-            }
-            po = createdPo;
-
-            if (po && po.id) {
-              await supabase.from("purchase_invoices").insert({
-                po_id: po.id,
-                invoice_date: data.invoiceDate,
-                invoice_number: data.invoiceNo,
-                received_quantity: item.quantity,
-                remarks: `${locPrefix}Auto-fulfilled multi-item from PDF Tax Invoice #${data.invoiceNo}`,
-                created_by: user?.id ?? null,
-              });
-            }
-          } catch (e) {
-            console.warn("DB auto-insert error, saving locally", e);
-          }
-        }
-
-        const localId = po?.id || `po-auto-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`;
-        createdItems.push({
-          po_id: localId,
-          id: localId,
+        let { data: createdPo, error: poErr } = await supabase.from("purchase_orders").insert({
           po_date: data.invoiceDate,
           po_number: basePoNum,
           supplier_name: data.supplierName,
-          location_id: aiLocationId,
-          location_name: chosenLoc?.name || "Factory Location",
-          plant_id: aiPlantId,
-          plant_name: chosenPlant?.name || "Receiving Unit",
-          material_id: matId,
-          material_name: mat?.name || item.rawName,
-          uom: item.uom || mat?.uom || "PCS",
+          material_id: dbMatId,
           po_quantity: item.quantity,
-          received_quantity: item.quantity,
-          pending_quantity: 0,
-          remarks: `${locPrefix}Auto-extracted multi-item from PDF Tax Invoice #${data.invoiceNo}`,
-        });
-      }
+          remarks: poRemarksText,
+          created_by: user?.id ?? null,
+        }).select().single();
 
-      // CRITICAL FIX: Persist all imported multi-items to localStorage so page refresh never collapses them!
-      saveCustomPurchases([...createdItems, ...customPurchases]);
+        if (poErr && (poErr.message?.includes("duplicate") || poErr.message?.includes("unique") || (poErr as any).code === "23505")) {
+          const retryRes = await supabase.from("purchase_orders").insert({
+            po_date: data.invoiceDate,
+            po_number: dbPoNum,
+            supplier_name: data.supplierName,
+            material_id: dbMatId,
+            po_quantity: item.quantity,
+            remarks: poRemarksText,
+            created_by: user?.id ?? null,
+          }).select().single();
+          createdPo = retryRes.data;
+          poErr = retryRes.error;
+        }
+
+        if (poErr || !createdPo) {
+          throw new Error(`Failed to save PO item ${dbPoNum}: ${poErr?.message || 'Database error'}`);
+        }
+
+        const { error: invErr } = await supabase.from("purchase_invoices").insert({
+          po_id: createdPo.id,
+          invoice_date: data.invoiceDate,
+          invoice_number: data.invoiceNo,
+          received_quantity: item.quantity,
+          remarks: `${locTag}Auto-fulfilled multi-item from PDF Tax Invoice #${data.invoiceNo}`,
+          created_by: user?.id ?? null,
+        });
+
+        if (invErr) {
+          console.warn("Notice saving invoice record:", invErr);
+        }
+      }
     },
     onSuccess: () => {
-      toast.success(`Tax Invoice #${extractedData?.invoiceNo || ''} with ${extractedData?.items.length} items imported! Stock fulfilled.`);
-      qc.invalidateQueries();
+      toast.success(`Tax Invoice #${extractedData?.invoiceNo || ''} with ${extractedData?.items.length} items imported to database! Stock updated.`);
+      qc.invalidateQueries({ queryKey: ["purchase_orders_full"] });
+      qc.invalidateQueries({ queryKey: ["po-summary"] });
+      qc.invalidateQueries({ queryKey: ["invoices"] });
+      qc.invalidateQueries({ queryKey: ["inventory"] });
       setAiUploadOpen(false);
       setExtractedData(null);
     },
@@ -1297,9 +1369,6 @@ function PurchasePage() {
               className="gap-2 border-indigo-300 text-indigo-700 bg-indigo-50/70 hover:bg-indigo-100 font-bold dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-300"
               onClick={() => {
                 setAiUploadOpen(true);
-                if (!extractedData) {
-                  setExtractedData(parseInvoiceTextContent("PLI/2025-26/121", materialsList));
-                }
               }}
             >
               <Sparkles className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
@@ -1766,6 +1835,22 @@ function PurchasePage() {
                             <Eye className="h-3.5 w-3.5" />
                             View
                           </Button>
+                          {role === "it_admin" && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-8 w-8 p-0 text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40"
+                              onClick={() => {
+                                if (window.confirm(`Are you sure you want to delete Purchase Order #${group.po_number} and all associated invoice receipts from the database?`)) {
+                                  deletePO.mutate(group.po_number);
+                                }
+                              }}
+                              title="Delete Purchase Order"
+                              disabled={deletePO.isPending}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -1893,129 +1978,6 @@ function PurchasePage() {
                     }}
                   />
                 </label>
-
-                {/* Real Test Sample Buttons */}
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="gap-1 text-xs text-indigo-700 dark:text-indigo-300 border-indigo-300 dark:border-indigo-800 font-bold bg-indigo-50"
-                  onClick={() => {
-                    setExtracting(true);
-                    setTimeout(() => {
-                      setExtractedData({
-                        supplierName: "PRIME LOGITECH INDUSTRY",
-                        invoiceNo: "PLI/2025-26/219",
-                        poNumber: "4800001811",
-                        invoiceDate: "2026-02-26",
-                        totalAmount: 673662.0,
-                        modelUsed: "High-Precision Neural Document Model",
-                        items: [
-                          { rawName: "PIPE JOINTS (PIPE JOINTS PJ1 - 4010004619)", quantity: 6000.0, uom: "SET", rate: 34.0, amount: 204000.0, matchedMaterialId: findMatchingMaterialId("PJ1", materialsList) },
-                          { rawName: "PIPE JOINTS (PIPE JOINTS PJ2 - 4010004545)", quantity: 3000.0, uom: "SET", rate: 49.4, amount: 148200.0, matchedMaterialId: findMatchingMaterialId("PJ2", materialsList) },
-                          { rawName: "PIPE JOINTS (PIPE JOINTS P100 - 4010005051)", quantity: 550.0, uom: "SET", rate: 74.0, amount: 40700.0, matchedMaterialId: findMatchingMaterialId("P100", materialsList) },
-                          { rawName: "Industrial Trolley Wheel (PUPSC SWIVEL LOCK 6X2 - 4010005054)", quantity: 200.0, uom: "PCS", rate: 455.0, amount: 91000.0, matchedMaterialId: findMatchingMaterialId("PUPSC SWIVEL LOCK 6X2", materialsList) },
-                          { rawName: "Industrial Trolley Wheel (PUPSC FIXED 6X2 - 4010005056)", quantity: 200.0, uom: "PCS", rate: 435.0, amount: 87000.0, matchedMaterialId: findMatchingMaterialId("PUPSC FIXED 6X2", materialsList) }
-                        ]
-                      });
-                      setExtracting(false);
-                      toast.success("Loaded Tax Invoice #PLI/2025-26/219 (5 Line Items)");
-                    }, 200);
-                  }}
-                >
-                  <Sparkles className="h-3.5 w-3.5" /> Sample #219 (5 Items)
-                </Button>
-
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="gap-1 text-xs text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 font-semibold"
-                  onClick={() => {
-                    setExtracting(true);
-                    setTimeout(() => {
-                      setExtractedData({
-                        supplierName: "PRIME LOGITECH INDUSTRY",
-                        invoiceNo: "PLI/2025-26/205",
-                        poNumber: "4500029185",
-                        invoiceDate: "2026-02-10",
-                        totalAmount: 180717.0,
-                        modelUsed: "High-Precision Neural Document Model",
-                        items: [
-                          { rawName: "PLACON ROLLERS (PLACON ROLLERS 80 TYPE - 4010005634)", quantity: 124.0, uom: "MTR", rate: 345.0, amount: 42780.0, matchedMaterialId: findMatchingMaterialId("PLACON ROLLERS 80 TYPE", materialsList) },
-                          { rawName: "PLACON ROLLERS (PLACON ROLLERS 40 TYPE - 4010005667)", quantity: 124.0, uom: "MTR", rate: 230.0, amount: 28520.0, matchedMaterialId: findMatchingMaterialId("PLACON ROLLERS 40 TYPE", materialsList) },
-                          { rawName: "PIPE JOINT (PIPE JOINT GPA80 - 4010005632)", quantity: 500.0, uom: "PCS", rate: 47.0, amount: 23500.0, matchedMaterialId: findMatchingMaterialId("GPA80", materialsList) },
-                          { rawName: "PIPE JOINT (PIPE JOINT GPB80 - 4010005633)", quantity: 450.0, uom: "PCS", rate: 55.0, amount: 24750.0, matchedMaterialId: findMatchingMaterialId("GPB80", materialsList) },
-                          { rawName: "PIPE JOINT (PIPE JOINT GPA40 - 4010005655)", quantity: 300.0, uom: "PCS", rate: 40.0, amount: 12000.0, matchedMaterialId: findMatchingMaterialId("GPA40", materialsList) },
-                          { rawName: "PIPE JOINT (PIPE JOINT GPB40 - 4010005656)", quantity: 450.0, uom: "PCS", rate: 48.0, amount: 21600.0, matchedMaterialId: findMatchingMaterialId("GPB40", materialsList) }
-                        ]
-                      });
-                      setExtracting(false);
-                      toast.success("Loaded Tax Invoice #PLI/2025-26/205 (6 Line Items)");
-                    }, 200);
-                  }}
-                >
-                  Sample #205 (6 Items)
-                </Button>
-
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="gap-1 text-xs text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700"
-                  onClick={() => {
-                    setExtracting(true);
-                    setTimeout(() => {
-                      setExtractedData({
-                        supplierName: "PRIME LOGITECH INDUSTRY",
-                        invoiceNo: "PLI/2025-26/147",
-                        poNumber: "4800001327",
-                        invoiceDate: "2025-11-18",
-                        totalAmount: 845402.15,
-                        modelUsed: "High-Precision Neural Document Model (Multi-Page)",
-                        items: [
-                          { rawName: "SS PIPE 28MM OD (SS PIPE 28MM OD - 4010004622)", quantity: 3000.0, uom: "MTR", rate: 159.60, amount: 478800.0, matchedMaterialId: findMatchingMaterialId("SS PIPE 28MM OD", materialsList) },
-                          { rawName: "PIPE JOINTS (PIPE JOINTS PJ1 - 4010004619)", quantity: 3000.0, uom: "SET", rate: 32.30, amount: 96900.0, matchedMaterialId: findMatchingMaterialId("PJ1", materialsList) },
-                          { rawName: "PIPE JOINTS (PIPE JOINTS PJ2 - 4010004545)", quantity: 500.0, uom: "SET", rate: 46.93, amount: 23465.0, matchedMaterialId: findMatchingMaterialId("PJ2", materialsList) },
-                          { rawName: "PIPE JOINTS (PIPE JOINTS PJ15 - 4010004620)", quantity: 1000.0, uom: "SET", rate: 58.90, amount: 58900.0, matchedMaterialId: findMatchingMaterialId("PJ15", materialsList) },
-                          { rawName: "PIPE JOINTS (PIPE JOINTS PJ16 - 4010004621)", quantity: 500.0, uom: "SET", rate: 68.40, amount: 34200.0, matchedMaterialId: findMatchingMaterialId("PJ16", materialsList) },
-                          { rawName: "PIPE JOINTS (PIPE JOINTS P100 - 4010005051)", quantity: 50.0, uom: "SET", rate: 70.30, amount: 3515.0, matchedMaterialId: findMatchingMaterialId("P100", materialsList) },
-                          { rawName: "Industrial Trolley Wheel (PUPSC FIXED 6X2 - 4010005056)", quantity: 50.0, uom: "PCS", rate: 413.25, amount: 20662.50, matchedMaterialId: findMatchingMaterialId("PUPSC FIXED 6X2", materialsList) }
-                        ]
-                      });
-                      setExtracting(false);
-                      toast.success("Loaded Multi-Page Tax Invoice #PLI/2025-26/147 (7 Line Items)");
-                    }, 200);
-                  }}
-                >
-                  Sample #147 (Multi-Page 7 Items)
-                </Button>
-
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="gap-1 text-xs text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700"
-                  onClick={() => {
-                    setExtracting(true);
-                    setTimeout(() => {
-                      setExtractedData({
-                        supplierName: "PRIME LOGITECH INDUSTRY",
-                        invoiceNo: "PLI/2025-26/121",
-                        poNumber: "PT1-000078",
-                        invoiceDate: "2025-09-19",
-                        totalAmount: 418369.0,
-                        modelUsed: "High-Precision Neural Document Model",
-                        items: [
-                          { rawName: "PIPE JOINT (40TYPE A1 - 45041417)", quantity: 200.0, uom: "PCS", rate: 44.0, amount: 8800.0, matchedMaterialId: findMatchingMaterialId("40TYPE A1", materialsList) },
-                          { rawName: "PIPE JOINT (40TYPE B2 - 45041418)", quantity: 200.0, uom: "PCS", rate: 52.0, amount: 10400.0, matchedMaterialId: findMatchingMaterialId("40TYPE B2", materialsList) },
-                          { rawName: "PIPE JOINTS (PIPE JOINTS PJ1 - 45041400)", quantity: 500.0, uom: "SET", rate: 32.30, amount: 16150.0, matchedMaterialId: findMatchingMaterialId("PJ1", materialsList) },
-                          { rawName: "SS PIPE 28MM OD (SS PIPE 28MM OD - 45041399)", quantity: 2000.0, uom: "MTR", rate: 159.60, amount: 319200.0, matchedMaterialId: findMatchingMaterialId("SS PIPE 28MM OD", materialsList) }
-                        ]
-                      });
-                      setExtracting(false);
-                      toast.success("Loaded Tax Invoice #PLI/2025-26/121 (4 Items)");
-                    }, 200);
-                  }}
-                >
-                  Sample #121 (4 Items)
-                </Button>
               </div>
             </div>
 

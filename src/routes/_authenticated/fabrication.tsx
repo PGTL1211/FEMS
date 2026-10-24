@@ -23,7 +23,8 @@ import { useSession } from "@/hooks/useSession";
 import { useRole } from "@/hooks/useRole";
 import { useLocationPlant } from "@/lib/location-context";
 
-import { DEMO_MATERIALS, DEMO_PRODUCTS, DEMO_DEPARTMENTS, DEMO_FABRICATIONS } from "@/lib/demo-data";
+import { getMaterialUnitWeight } from "@/lib/material-weights";
+import { parseLocationFromRemarks } from "@/routes/_authenticated/purchase";
 import {
   STANDARD_PRODUCT_BOM_TEMPLATES,
   evaluateWeightTolerance,
@@ -77,6 +78,10 @@ export function FabricationPage() {
     return getUserLocations(user?.email, role);
   }, [getUserLocations, user?.email, role, locations]);
 
+  const allowedLocationIds = useMemo(() => {
+    return new Set(userLocations.map((l) => l.id));
+  }, [userLocations]);
+
   const userPlants = useMemo(() => {
     return getUserPlants(fabLocationId, user?.email, role);
   }, [getUserPlants, fabLocationId, user?.email, role, locations]);
@@ -110,41 +115,25 @@ export function FabricationPage() {
       .order("fab_date", { ascending: false })).data ?? [],
   });
 
-  const [customFabrications, setCustomFabrications] = useState<any[]>(() => {
-    if (typeof window === "undefined") return [];
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY_CUSTOM_FABS);
-      if (saved) return JSON.parse(saved);
-    } catch (e) {
-      console.warn("Failed to load custom fabrications", e);
-    }
-    return [];
-  });
-
-  const saveCustomFabs = (list: any[]) => {
-    setCustomFabrications(list);
+  // Clear legacy local storage fabrications on mount to eliminate any lingering demo data
+  useEffect(() => {
     if (typeof window !== "undefined") {
-      localStorage.setItem(STORAGE_KEY_CUSTOM_FABS, JSON.stringify(list));
+      try {
+        localStorage.removeItem(STORAGE_KEY_CUSTOM_FABS);
+      } catch {}
     }
-  };
+  }, []);
 
-  const productsList = (productsQuery.data && productsQuery.data.length > 0) ? productsQuery.data : DEMO_PRODUCTS;
-  const materialsList = (materialsQuery.data && materialsQuery.data.length > 0) ? materialsQuery.data : DEMO_MATERIALS;
-  const rawDepts = (departmentsQuery.data && departmentsQuery.data.length > 0) ? departmentsQuery.data : DEMO_DEPARTMENTS;
+  const [customFabrications, setCustomFabrications] = useState<any[]>([]);
+
+  const productsList = productsQuery.data ?? [];
+  const materialsList = materialsQuery.data ?? [];
+  const rawDepts = departmentsQuery.data ?? [];
   const departmentsList = rawDepts.filter((d: any) => !d.name?.startsWith("__FEMS_"));
 
   const materialsById = useMemo(() => {
     const map: Record<string, any> = {};
     materialsList.forEach((m: any) => {
-      const mName = (m.name || "").trim().toLowerCase();
-      const mCode = (m.code || "").trim().toLowerCase();
-      const demoRef = DEMO_MATERIALS.find(
-        (dm) =>
-          dm.id === m.id ||
-          dm.material_id === m.material_id ||
-          (mCode && dm.code?.toLowerCase() === mCode) ||
-          (mName && dm.name?.toLowerCase() === mName)
-      );
       let descWeight: number | null = null;
       if (m.description) {
         const match = String(m.description).match(/weight[:\s=]+([0-9]+(?:\.[0-9]+)?)/i);
@@ -153,9 +142,10 @@ export function FabricationPage() {
           if (!isNaN(parsed) && parsed > 0) descWeight = parsed;
         }
       }
+      const refWeight = getMaterialUnitWeight(m);
       const enriched = {
         ...m,
-        unit_weight_kg: Number(m.unit_weight_kg ?? descWeight ?? demoRef?.unit_weight_kg ?? 0.5),
+        unit_weight_kg: Number(m.unit_weight_kg ?? descWeight ?? refWeight ?? 0.5),
       };
       const key = m.material_id || m.id;
       if (key) map[key] = enriched;
@@ -165,7 +155,7 @@ export function FabricationPage() {
     return map;
   }, [materialsList]);
 
-  const dbFabList = (listQuery.data && listQuery.data.length > 0) ? listQuery.data : DEMO_FABRICATIONS;
+  const dbFabList = listQuery.data ?? [];
 
   // Enrich raw fabrication records with BOM materials, weights, handover data, and tolerance audit
   const fabricationsList = useMemo(() => {
@@ -289,8 +279,14 @@ export function FabricationPage() {
           : "Lightweight tubular structure specified; non-structural bracing optimized.";
       }
 
+      const locInfo = parseLocationFromRemarks(remarksStr, locations);
+
       merged.push({
         ...item,
+        location_id: item.location_id || locInfo.locationId,
+        location_name: item.location_name || locInfo.locationName,
+        plant_id: item.plant_id || locInfo.plantId,
+        plant_name: item.plant_name || locInfo.plantName,
         fabrication_materials: fmList,
         expected_bom_weight_kg: totalExpectedWeight,
         actual_weight_kg: actualWeight,
@@ -313,7 +309,7 @@ export function FabricationPage() {
     (customFabrications || []).forEach((item: any) => processItem(item, true));
 
     return merged;
-  }, [dbFabList, customFabrications, materialsById, toleranceFactor]);
+  }, [dbFabList, customFabrications, materialsById, toleranceFactor, locations]);
 
   // Management Filter Tabs: 'all' | 'alerts' | 'passed'
   const [managementFilterTab, setManagementFilterTab] = useState<"all" | "alerts" | "passed">("all");
@@ -586,7 +582,9 @@ export function FabricationPage() {
 
       const chosenLoc = locations.find((l) => l.id === fabLocationId);
       const chosenPlant = chosenLoc?.plants.find((p) => p.id === fabPlantId);
-      const locPrefix = chosenLoc ? `[${chosenLoc.name} - ${chosenPlant?.name || 'Plant'}] ` : '';
+      const locTag = chosenLoc
+        ? `[LOC:${chosenLoc.id}|PLANT:${chosenPlant?.id || ""}|${chosenLoc.name} - ${chosenPlant?.name || "Plant"}] `
+        : "";
 
       // 1. Upload weighing scale photo to Supabase Storage bucket 'fabrication_images'
       let uploadedPhotoUrl = handoverImage;
@@ -604,81 +602,39 @@ export function FabricationPage() {
       const photoTag = `[Photo: ${uploadedPhotoUrl}]`;
       const handoverByTag = `[HandoverBy: ${handoverBy.trim()}]`;
       const weightSummaryNote = `[Weight: BOM ${bomCalculations.totalBatchExpectedWeight}kg | Actual ${currentActualWeight}kg (${formWeightAudit.variancePct > 0 ? '+' : ''}${formWeightAudit.variancePct}%)] [Handover: ${handoverDept} | By: ${handoverBy.trim()} -> To: ${handoverPerson.trim()}]`;
-      const fullRemarks = `${locPrefix}${photoTag} ${handoverByTag} ${weightSummaryNote} ${remarks || ""}`.trim();
+      const fullRemarks = `${locTag}${photoTag} ${handoverByTag} ${weightSummaryNote} ${remarks || ""}`.trim();
 
-      let fabId = `fab-${Date.now()}`;
-      try {
-        const { data: fab, error } = await supabase.from("fabrications").insert({
-          fab_date: fabDate,
-          product_id: productId,
-          product_quantity: qty,
-          department_id: departmentId || null,
-          supervisor_name: supervisor || handoverBy || null,
-          remarks: fullRemarks,
-          created_by: user?.id ?? null,
-        }).select().single();
-        if (fab) fabId = fab.id;
+      const { data: fab, error } = await supabase.from("fabrications").insert({
+        fab_date: fabDate,
+        product_id: productId,
+        product_quantity: qty,
+        department_id: departmentId || null,
+        supervisor_name: supervisor || handoverBy || null,
+        remarks: fullRemarks,
+        created_by: user?.id ?? null,
+      }).select().single();
 
-        const fmRows = valid.map((r) => ({
-          fabrication_id: fabId,
-          material_id: r.material_id,
-          required_qty_per_product: Number(r.required),
-          total_quantity: Number(r.required) * qty,
-        }));
-        await supabase.from("fabrication_materials").insert(fmRows);
-      } catch (e) {
-        console.warn("DB insert error, saving locally", e);
+      if (error || !fab) {
+        throw new Error(`Failed to save fabrication in database: ${error?.message || "Database insert error"}`);
       }
 
-      const prodObj = productsList.find((p: any) => p.id === productId);
-      const deptObj = departmentsList.find((d: any) => d.id === departmentId);
-
-      const newFabRecord = {
-        id: fabId,
-        fab_date: fabDate,
-        product_quantity: qty,
-        supervisor_name: supervisor || "Supervisor",
-        remarks: remarks || null,
-        location_id: fabLocationId,
-        location_name: chosenLoc?.name || "Bhiwadi",
-        plant_id: fabPlantId,
-        plant_name: chosenPlant?.name || "NGM Plant",
-        products: { name: prodObj?.name || "Fabricated Product" },
-        departments: { name: deptObj?.name || "Fabrication" },
-        fabrication_materials: valid.map((r) => {
-          const m = materialsById[r.material_id];
-          return {
-            id: `fm-${Date.now()}-${r.material_id}`,
-            material_id: r.material_id,
-            required_qty_per_product: Number(r.required),
-            total_quantity: Number(r.required) * qty,
-            materials: {
-              name: m?.name || "Raw Material",
-              uom: m?.uom || "PCS",
-              unit_weight_kg: Number(r.unit_weight_kg ?? m?.unit_weight_kg ?? 0.5),
-            },
-          };
-        }),
-        // Weight & Handover Details
-        expected_bom_weight_kg: bomCalculations.totalBatchExpectedWeight,
-        actual_weight_kg: currentActualWeight,
-        weight_variance_kg: formWeightAudit.varianceKg,
-        weight_variance_pct: formWeightAudit.variancePct,
-        tolerance_factor_pct: toleranceFactor,
-        is_discrepancy_alert: formWeightAudit.isAlert,
-        discrepancy_reason: discrepancyReason || null,
-        handover_department: handoverDept,
-        handover_by: handoverBy,
-        handover_person_name: handoverPerson,
-        handover_image: uploadedPhotoUrl,
-        individual_weights: weighingMode === "individual" ? individualWeights.map((w) => Number(w || 0)) : [],
-      };
-
-      saveCustomFabs([newFabRecord, ...customFabrications]);
+      const fmRows = valid.map((r) => ({
+        fabrication_id: fab.id,
+        material_id: r.material_id,
+        required_qty_per_product: Number(r.required),
+        total_quantity: Number(r.required) * qty,
+      }));
+      const { error: fmErr } = await supabase.from("fabrication_materials").insert(fmRows);
+      if (fmErr) {
+        throw new Error(`Failed to save fabrication BOM materials: ${fmErr.message}`);
+      }
     },
     onSuccess: () => {
-      toast.success("Fabrication entry and weight handover saved successfully!");
-      qc.invalidateQueries();
+      toast.success("Fabrication entry and weight handover saved to database!");
+      qc.invalidateQueries({ queryKey: ["fabrications"] });
+      qc.invalidateQueries({ queryKey: ["fabrications-recent"] });
+      qc.invalidateQueries({ queryKey: ["inventory"] });
+      qc.invalidateQueries({ queryKey: ["inventory-materials"] });
       setOpen(false);
       resetForm();
     },
@@ -718,6 +674,11 @@ export function FabricationPage() {
   // Apply Search, Location, and Management Tab Filters
   const filteredFabrications = useMemo(() => {
     return fabricationsList.filter((f: any) => {
+      // Role-wise filter: Operators only see their assigned locations
+      if (role === "operator" && allowedLocationIds.size > 0 && f.location_id && !allowedLocationIds.has(f.location_id)) {
+        return false;
+      }
+
       // Location and Plant filter
       if (selectedLocationId !== "ALL" && f.location_id && f.location_id !== selectedLocationId) return false;
       if (selectedPlantId !== "ALL" && f.plant_id && f.plant_id !== selectedPlantId) return false;

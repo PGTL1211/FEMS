@@ -16,7 +16,6 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
-import { DEMO_MATERIALS, DEMO_PURCHASES, DEMO_FABRICATIONS } from "@/lib/demo-data";
 import { useLocationPlant } from "@/lib/location-context";
 
 type NavItem = { to: string; label: string; icon: React.ComponentType<{ className?: string }>; roles?: AppRole[] };
@@ -186,9 +185,9 @@ export function AppShell({ children }: { children: ReactNode }) {
         supabase.from("fabrications").select("id, fab_date, product_quantity, supervisor_name, remarks, products(name), departments(name)").order("fab_date", { ascending: false }),
       ]);
 
-      const inventoryList = (invRes.data && invRes.data.length > 0) ? invRes.data : DEMO_MATERIALS;
-      const purchaseList = (poRes.data && poRes.data.length > 0) ? poRes.data : DEMO_PURCHASES;
-      const fabList = (fabRes.data && fabRes.data.length > 0) ? fabRes.data : DEMO_FABRICATIONS;
+      const inventoryList = invRes.data ?? [];
+      const purchaseList = poRes.data ?? [];
+      const fabList = fabRes.data ?? [];
 
       const dateStr = format(new Date(), "yyyy-MM-dd HH:mm");
       const locLabel = activeLocation ? activeLocation.name : "All Locations";

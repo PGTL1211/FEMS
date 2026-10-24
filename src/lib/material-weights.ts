@@ -1,9 +1,42 @@
-// Centralized Material Weight Calculation & Smart Weight Formatter
-import { DEMO_MATERIALS } from "@/lib/demo-data";
+// Standard reference unit weights (kg) for common hardware materials if not configured in database
+const STANDARD_REFERENCE_WEIGHTS: Record<string, number> = {
+  "PLC-40": 0.85,
+  "PLACON-40": 0.85,
+  "PLC-80": 1.40,
+  "PLACON-80": 1.40,
+  "A1-40": 0.18,
+  "GPA40": 0.18,
+  "A1-80": 0.32,
+  "GPA80": 0.32,
+  "B2-40": 0.20,
+  "GPB40": 0.20,
+  "B2-80": 0.35,
+  "GPB80": 0.35,
+  "PJ1": 0.28,
+  "P100": 0.45,
+  "PJ14": 0.32,
+  "PJ15": 0.35,
+  "PJ16": 0.36,
+  "PJ18": 0.38,
+  "PJ2": 0.30,
+  "PJ3": 0.34,
+  "PJ4": 0.32,
+  "PJ5": 0.30,
+  "PJ7": 0.32,
+  "PJ8": 0.34,
+  "SS-PIPE": 1.25,
+  "SS-PIPE-28": 1.25,
+  "PU-6X2-SL": 2.10,
+  "PU-6X2-F": 1.85,
+  "PU-3-S": 0.45,
+  "PU-3-SL": 0.52,
+  "END-CAP": 0.02,
+  "END-CAP-28": 0.02,
+};
 
 /**
  * Returns unit weight in kg for any material record or PO line item.
- * Evaluates explicit unit_weight_kg, embedded description tag, or matches against DEMO_MATERIALS catalog.
+ * Evaluates explicit unit_weight_kg, embedded description tag, or standard hardware weight catalog.
  */
 export function getMaterialUnitWeight(m: any): number {
   if (!m) return 0.5;
@@ -20,19 +53,14 @@ export function getMaterialUnitWeight(m: any): number {
     }
   }
 
-  const mId = m.id || m.material_id;
-  const mName = (m.name || m.material_name || "").trim().toLowerCase();
-  const mCode = (m.code || "").trim().toLowerCase();
+  const mCode = (m.code || "").trim().toUpperCase();
+  if (mCode && STANDARD_REFERENCE_WEIGHTS[mCode] != null) {
+    return STANDARD_REFERENCE_WEIGHTS[mCode];
+  }
 
-  const found = DEMO_MATERIALS.find(
-    (dm) =>
-      (mId && (dm.id === mId || dm.material_id === mId)) ||
-      (mCode && dm.code?.toLowerCase() === mCode) ||
-      (mName && dm.name?.toLowerCase() === mName)
-  );
-
-  if (found?.unit_weight_kg != null) {
-    return Number(found.unit_weight_kg);
+  const mName = (m.name || m.material_name || "").trim().toUpperCase();
+  for (const [code, weight] of Object.entries(STANDARD_REFERENCE_WEIGHTS)) {
+    if (mName.includes(code)) return weight;
   }
 
   return 0.5;

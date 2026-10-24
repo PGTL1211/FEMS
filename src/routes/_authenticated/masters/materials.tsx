@@ -23,7 +23,6 @@ import { Plus, Pencil, Trash2, Search, Download, ShieldCheck, Lock, CheckCircle2
 import { useState } from "react";
 import { toast } from "sonner";
 
-import { DEMO_MATERIALS } from "@/lib/demo-data";
 import { useSession } from "@/hooks/useSession";
 import { useRole } from "@/hooks/useRole";
 import { updateMaterial, deleteMaterial } from "@/lib/materials.functions";
@@ -50,7 +49,7 @@ function MaterialsPage() {
     queryKey: ["materials-all"],
     queryFn: async () => (await supabase.from("materials").select("*").order("name")).data ?? [],
   });
-  const rawMaterials = (list.data && list.data.length > 0) ? list.data : DEMO_MATERIALS;
+  const rawMaterials = list.data ?? [];
 
   // New material modal state
   const [open, setOpen] = useState(false);
@@ -214,18 +213,6 @@ function MaterialsPage() {
         if (error) throw error;
       }
 
-      // Also sync in-memory DEMO_MATERIALS if matching
-      const dmIdx = DEMO_MATERIALS.findIndex(
-        (dm) => dm.id === editingMaterial.id || dm.code?.toLowerCase() === editForm.code.toLowerCase()
-      );
-      if (dmIdx !== -1) {
-        DEMO_MATERIALS[dmIdx].name = editForm.name.trim();
-        DEMO_MATERIALS[dmIdx].code = editForm.code.trim();
-        DEMO_MATERIALS[dmIdx].uom = editForm.uom.trim();
-        DEMO_MATERIALS[dmIdx].unit_weight_kg = unitWt;
-        DEMO_MATERIALS[dmIdx].minimum_stock = Number(editForm.minimum_stock) || 0;
-      }
-
       toast.success(`"${editForm.name}" updated successfully in database!`);
       await qc.invalidateQueries({ queryKey: ["materials-all"] });
       await qc.invalidateQueries({ queryKey: ["materials"] });
@@ -274,14 +261,6 @@ function MaterialsPage() {
           }
           throw error;
         }
-      }
-
-      // Also remove from in-memory DEMO_MATERIALS
-      const dmIdx = DEMO_MATERIALS.findIndex(
-        (dm) => dm.id === materialToDelete.id || dm.code?.toLowerCase() === materialToDelete.code?.toLowerCase()
-      );
-      if (dmIdx !== -1) {
-        DEMO_MATERIALS.splice(dmIdx, 1);
       }
 
       toast.success(`"${materialToDelete.name}" successfully deleted from database!`);

@@ -12,7 +12,22 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 
-import { DEMO_DEPARTMENTS } from "@/lib/demo-data";
+const STANDARD_MANUFACTURING_DEPTS = [
+  { name: "Fabrication", description: "Sheet Metal Cutting, Bending, Welding & Structural Fabrication" },
+  { name: "Assembly", description: "Line Assembly, Sub-assembly & Mechanical Fitting" },
+  { name: "Quality Assurance & Control (QA/QC)", description: "Raw Material Inspection, In-Process QC & Final PDI Inspection" },
+  { name: "Innovation & R&D", description: "Product Design, CAD/CAM Prototyping & Process Engineering" },
+  { name: "Production Planning & Control (PPC)", description: "Scheduling, Work Order Dispatch & Capacity Planning" },
+  { name: "Stores & Warehouse", description: "Raw Material Inwarding, Kitting & Finished Goods Inventory" },
+  { name: "Purchase & Procurement", description: "Vendor Management, Material Sourcing & Purchase Orders" },
+  { name: "Maintenance & Engineering", description: "Machine Maintenance, Preventive Checks & Facility Engineering" },
+  { name: "Toolroom & Jig/Fixture", description: "Die Repair, Custom Tooling, Jigs & Fixtures Maintenance" },
+  { name: "Paint Shop", description: "Powder Coating, Electroplating & Surface Pre-treatment" },
+  { name: "Dispatch & Logistics", description: "Packaging, Shipping, E-Way Bill & Freight Management" },
+  { name: "Environment, Health & Safety (EHS)", description: "Industrial Safety, PPE Compliance & Waste Management" },
+  { name: "Finance & Accounts", description: "Material Costing, Invoicing, Vendor Payments & Auditing" },
+  { name: "Human Resources & Admin", description: "Workforce Planning, Operator Attendance & Plant Security" }
+];
 
 export const Route = createFileRoute("/_authenticated/masters/departments")({
   head: () => ({ meta: [{ title: "Departments Master — FEMS" }] }),
@@ -31,7 +46,7 @@ function DeptPage() {
   const [desc, setDesc] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
 
-  const rawDepts = (list.data && list.data.length > 0) ? list.data : DEMO_DEPARTMENTS;
+  const rawDepts = list.data ?? [];
   const departmentsList = rawDepts.filter((d: any) => !d.name?.startsWith("__FEMS_"));
 
   const filteredDepts = departmentsList.filter((d: any) =>
@@ -57,7 +72,7 @@ function DeptPage() {
 
   const seedAllManufacturingDepts = useMutation({
     mutationFn: async () => {
-      for (const d of DEMO_DEPARTMENTS) {
+      for (const d of STANDARD_MANUFACTURING_DEPTS) {
         await supabase.from("departments").insert({
           name: d.name,
           description: d.description

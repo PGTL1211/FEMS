@@ -14,8 +14,6 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { safeFormatDate } from "@/lib/utils";
 
-import { DEMO_PRODUCTS } from "@/lib/demo-data";
-
 export const Route = createFileRoute("/_authenticated/masters/products")({
   head: () => ({ meta: [{ title: "Products — FEMS" }] }),
   component: ProductsPage,
@@ -24,7 +22,7 @@ export const Route = createFileRoute("/_authenticated/masters/products")({
 function ProductsPage() {
   const qc = useQueryClient();
   const list = useQuery({ queryKey: ["products-all"], queryFn: async () => (await supabase.from("products").select("*").order("name")).data ?? [] });
-  const rawProducts = (list.data && list.data.length > 0) ? list.data : DEMO_PRODUCTS;
+  const rawProducts = list.data ?? [];
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");

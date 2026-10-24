@@ -10,9 +10,12 @@ import { useMemo, useState } from "react";
 import { Search, Download, Boxes, TrendingDown, ShoppingCart, AlertTriangle, Layers, Info, Scale } from "lucide-react";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
 import { Badge } from "@/components/ui/badge";
-
-import { DEMO_MATERIALS } from "@/lib/demo-data";
 import { getMaterialUnitWeight, formatSmartWeight } from "@/lib/material-weights";
+
+import { useLocationPlant } from "@/lib/location-context";
+import { useRole, roleLabel } from "@/hooks/useRole";
+import { parseLocationFromRemarks } from "@/routes/_authenticated/purchase";
+import { MapPin, ShieldCheck } from "lucide-react";
 
 export const Route = createFileRoute("/_authenticated/inventory")({
   head: () => ({ meta: [{ title: "Inventory — FEMS" }] }),
@@ -25,25 +28,139 @@ function InventoryPage() {
   const [viewMode, setViewMode] = useState<"units" | "weight">("units");
   const [selectedMaterial, setSelectedMaterial] = useState<any | null>(null);
 
+  const { locations, selectedLocationId, selectedPlantId, activeLocation, activePlant, getUserLocations } = useLocationPlant();
+
+  const userQuery = useQuery({
+    queryKey: ["auth_user"],
+    queryFn: async () => (await supabase.auth.getUser()).data.user,
+  });
+  const user = userQuery.data;
+  const { data: role } = useRole(user?.id, user?.email);
+
+  const userLocations = useMemo(() => {
+    return getUserLocations(user?.email, role);
+  }, [getUserLocations, user?.email, role, locations]);
+
+  const allowedLocationIds = useMemo(() => {
+    return new Set(userLocations.map((l) => l.id));
+  }, [userLocations]);
+
+  // Main inventory query directly from Supabase inventory_view with fallback to materials table
   const inv = useQuery({
     queryKey: ["inventory"],
-    queryFn: async () => (await supabase.from("inventory_view").select("*").order("name")).data ?? [],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("inventory_view").select("*").order("name");
+      if (error || !data || data.length === 0) {
+        const { data: mats } = await supabase.from("materials").select("*").order("name");
+        return (mats ?? []).map((m: any) => ({
+          material_id: m.id,
+          name: m.name,
+          code: m.code,
+          uom: m.uom,
+          minimum_stock: m.minimum_stock ?? 0,
+          total_purchased: 0,
+          total_consumed: 0,
+          current_stock: 0,
+          status: "low",
+        }));
+      }
+      return data;
+    },
   });
 
-  const rawList = (inv.data && inv.data.length > 0) ? inv.data : DEMO_MATERIALS;
+  // Query purchase orders with invoices for location-specific stock calculation
+  const locationPOs = useQuery({
+    queryKey: ["inventory_location_pos"],
+    queryFn: async () => {
+      const { data } = await supabase.from("purchase_orders").select(`
+        id,
+        material_id,
+        remarks,
+        purchase_invoices (
+          received_quantity
+        )
+      `);
+      return data ?? [];
+    },
+  });
+
+  // Query fabrications for location-specific stock consumption calculation
+  const locationFabs = useQuery({
+    queryKey: ["inventory_location_fabs"],
+    queryFn: async () => {
+      const { data } = await supabase.from("fabrications").select(`
+        id,
+        remarks,
+        fabrication_materials (
+          material_id,
+          total_quantity
+        )
+      `);
+      return data ?? [];
+    },
+  });
+
+  const rawList = inv.data ?? [];
+
+  // Determine if location filtering should be applied
+  const isLocationFiltered = selectedLocationId !== "ALL" || selectedPlantId !== "ALL" || (role === "operator" && allowedLocationIds.size > 0 && selectedLocationId === "ALL");
+  const targetLocationId = selectedLocationId !== "ALL" ? selectedLocationId : (role === "operator" && userLocations[0]?.id ? userLocations[0].id : null);
 
   const itemsWithWeight = useMemo(() => {
+    // If location filter is active, aggregate purchases and consumptions per material for that location
+    const locPurchasedMap: Record<string, number> = {};
+    const locConsumedMap: Record<string, number> = {};
+
+    if (isLocationFiltered && targetLocationId) {
+      const poRows = locationPOs.data ?? [];
+      poRows.forEach((p: any) => {
+        const locInfo = parseLocationFromRemarks(p.remarks, locations);
+        if (locInfo.locationId === targetLocationId) {
+          if (selectedPlantId === "ALL" || locInfo.plantId === selectedPlantId) {
+            const matId = p.material_id;
+            const invs = Array.isArray(p.purchase_invoices) ? p.purchase_invoices : [];
+            const rQty = invs.reduce((s: number, invItem: any) => s + Number(invItem.received_quantity || 0), 0);
+            locPurchasedMap[matId] = (locPurchasedMap[matId] || 0) + rQty;
+          }
+        }
+      });
+
+      const fabRows = locationFabs.data ?? [];
+      fabRows.forEach((f: any) => {
+        const locInfo = parseLocationFromRemarks(f.remarks, locations);
+        if (locInfo.locationId === targetLocationId) {
+          if (selectedPlantId === "ALL" || locInfo.plantId === selectedPlantId) {
+            const fmList = Array.isArray(f.fabrication_materials) ? f.fabrication_materials : [];
+            fmList.forEach((fm: any) => {
+              const matId = fm.material_id;
+              const cQty = Number(fm.total_quantity || 0);
+              locConsumedMap[matId] = (locConsumedMap[matId] || 0) + cQty;
+            });
+          }
+        }
+      });
+    }
+
     return rawList.map((r) => {
       const unitWeight = getMaterialUnitWeight(r);
-      const purchasedQty = Number(r.total_purchased ?? 0);
-      const consumedQty = Number(r.total_consumed ?? 0);
-      const stockQty = Number(r.current_stock ?? 0);
       const minQty = Number(r.minimum_stock ?? 0);
+
+      let purchasedQty = Number(r.total_purchased ?? 0);
+      let consumedQty = Number(r.total_consumed ?? 0);
+      let stockQty = Number(r.current_stock ?? 0);
+
+      if (isLocationFiltered && targetLocationId && r.material_id) {
+        purchasedQty = locPurchasedMap[r.material_id] ?? 0;
+        consumedQty = locConsumedMap[r.material_id] ?? 0;
+        stockQty = Math.max(0, purchasedQty - consumedQty);
+      }
 
       const purchasedWeight = purchasedQty * unitWeight;
       const consumedWeight = consumedQty * unitWeight;
       const stockWeight = stockQty * unitWeight;
       const minStockWeight = minQty * unitWeight;
+
+      const computedStatus = stockQty <= 0 ? "critical" : stockQty < minQty ? "low" : "healthy";
 
       return {
         ...r,
@@ -56,9 +173,10 @@ function InventoryPage() {
         stockWeight,
         minQty,
         minStockWeight,
+        status: isLocationFiltered ? computedStatus : (r.status || computedStatus),
       };
     });
-  }, [rawList]);
+  }, [rawList, isLocationFiltered, targetLocationId, selectedPlantId, locationPOs.data, locationFabs.data, locations]);
 
   // Summary Metrics
   const totalItems = itemsWithWeight.length;
@@ -140,9 +258,19 @@ function InventoryPage() {
         title="Inventory Stock Master"
         description="Real-time stock ledger with automatic weight conversion. Automatically updated on every purchase invoice and fabrication entry."
         actions={
-          <Button variant="outline" size="sm" onClick={exportCSV} disabled={rows.length === 0} className="h-8 text-xs font-semibold">
-            <Download className="h-3.5 w-3.5 mr-1.5" /> Export CSV
-          </Button>
+          <div className="flex items-center gap-2">
+            <Badge variant="outline" className="hidden sm:inline-flex bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700 py-1 px-2.5 text-xs font-semibold">
+              <MapPin className="h-3.5 w-3.5 mr-1 text-primary" />
+              {activeLocation ? `${activeLocation.name}${activePlant ? ` — ${activePlant.name}` : ""}` : "All Locations (Global Stock)"}
+            </Badge>
+            <Badge variant="secondary" className="hidden md:inline-flex text-[11px] font-bold uppercase tracking-wider py-1 px-2">
+              <ShieldCheck className="h-3.5 w-3.5 mr-1 text-emerald-600" />
+              {roleLabel(role)}
+            </Badge>
+            <Button variant="outline" size="sm" onClick={exportCSV} disabled={rows.length === 0} className="h-8 text-xs font-semibold">
+              <Download className="h-3.5 w-3.5 mr-1.5" /> Export CSV
+            </Button>
+          </div>
         }
       />
 
