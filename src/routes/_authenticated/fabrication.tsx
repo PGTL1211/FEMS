@@ -408,6 +408,11 @@ export function FabricationPage() {
     }
   };
 
+  const removeStandardBomForProduct = () => {
+    setRows([{ material_id: "", required: "" }]);
+    toast.info("Standard BOM recipe removed. Add materials manually.");
+  };
+
   const resetForm = () => {
     setFabDate(format(new Date(), "yyyy-MM-dd"));
     setProductId("");
@@ -886,7 +891,7 @@ export function FabricationPage() {
                             Each raw material includes its unit weight (kg). Approx total weight is calculated automatically.
                           </p>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <Button
                             type="button"
                             size="sm"
@@ -895,6 +900,16 @@ export function FabricationPage() {
                             className="h-8 text-xs font-bold gap-1 text-indigo-600 border-indigo-200 hover:bg-indigo-50"
                           >
                             <Sparkles className="h-3 w-3" /> Load Standard Recipe
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={removeStandardBomForProduct}
+                            disabled={rows.length === 1 && !rows[0].material_id && !rows[0].required}
+                            className="h-8 text-xs font-bold gap-1 text-rose-600 border-rose-200 hover:bg-rose-50"
+                          >
+                            <X className="h-3 w-3" /> Remove Standard Recipe
                           </Button>
                           <Button
                             type="button"
@@ -961,7 +976,7 @@ export function FabricationPage() {
                                           const key = mm.material_id || mm.id;
                                           const isAlreadySelected = rows.some((r, idx) => idx !== i && r.material_id === key);
                                           const stockVal = Number(mm.current_stock ?? 0);
-                                          const wt = mm.unit_weight_kg ?? 0.5;
+                                          const wt = materialsById[key]?.unit_weight_kg ?? mm.unit_weight_kg ?? getMaterialUnitWeight(mm);
                                           return (
                                             <SelectItem key={key} value={key} disabled={isAlreadySelected}>
                                               <div className="flex items-center justify-between gap-3 w-full text-xs">
