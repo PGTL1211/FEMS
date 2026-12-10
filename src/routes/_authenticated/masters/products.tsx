@@ -13,10 +13,15 @@ import { Plus, Trash2, Search, Package } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { safeFormatDate } from "@/lib/utils";
+import { RequireRole } from "@/components/require-role";
 
 export const Route = createFileRoute("/_authenticated/masters/products")({
   head: () => ({ meta: [{ title: "Products — FEMS" }] }),
-  component: ProductsPage,
+  component: () => (
+    <RequireRole allowedRoles={["it_admin"]}>
+      <ProductsPage />
+    </RequireRole>
+  ),
 });
 
 function ProductsPage() {

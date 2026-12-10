@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import { useLocationPlant } from "@/lib/location-context";
+import { parseLocationFromRemarks } from "@/routes/_authenticated/purchase";
 
 type NavItem = { to: string; label: string; icon: React.ComponentType<{ className?: string }>; roles?: AppRole[] };
 
@@ -125,11 +126,17 @@ function DrawerNav({
 }
 
 export function AppShell({ children }: { children: ReactNode }) {
-  const { user } = useSession();
+  const { user, loading: sessionLoading } = useSession();
   const { data: role } = useRole(user?.id, user?.email);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [drawerOpen, setDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    if (!sessionLoading && !user) {
+      navigate({ to: "/auth", replace: true });
+    }
+  }, [sessionLoading, user, navigate]);
 
   const {
     locations,
@@ -142,7 +149,11 @@ export function AppShell({ children }: { children: ReactNode }) {
     availablePlants,
     getUserLocations,
     getUserPlants,
+    hasGlobalLocationAccess,
   } = useLocationPlant();
+
+  const hasGlobal = hasGlobalLocationAccess(user?.email, role);
+  const canExportReports = role === "it_admin" || role === "hod";
 
   const userHeaderLocations = useMemo(() => {
     return getUserLocations(user?.email, role);
@@ -154,6 +165,31 @@ export function AppShell({ children }: { children: ReactNode }) {
     }
     return getUserPlants(selectedLocationId, user?.email, role);
   }, [userHeaderLocations, selectedLocationId, getUserPlants, user?.email, role]);
+
+  // Clamp selectedLocationId and selectedPlantId to the user's authorized locations/plants
+  useEffect(() => {
+    if (!role) return;
+    if (!hasGlobal) {
+      if (userHeaderLocations.length === 0) {
+        if (selectedLocationId !== "ALL") setSelectedLocationId("ALL");
+        return;
+      }
+      const locAllowed =
+        selectedLocationId === "ALL"
+          ? userHeaderLocations.length > 1
+          : userHeaderLocations.some((l) => l.id === selectedLocationId);
+
+      if (!locAllowed) {
+        setSelectedLocationId(userHeaderLocations[0].id);
+        return;
+      }
+      if (selectedPlantId !== "ALL" && !userHeaderPlants.some((p) => p.id === selectedPlantId)) {
+        setSelectedPlantId(userHeaderPlants.length === 1 ? userHeaderPlants[0].id : "ALL");
+      } else if (userHeaderPlants.length === 1 && selectedPlantId === "ALL") {
+        setSelectedPlantId(userHeaderPlants[0].id);
+      }
+    }
+  }, [role, hasGlobal, userHeaderLocations, userHeaderPlants, selectedLocationId, selectedPlantId, setSelectedLocationId, setSelectedPlantId]);
 
   // Real-time synchronization with Supabase Database
   useEffect(() => {
@@ -177,17 +213,91 @@ export function AppShell({ children }: { children: ReactNode }) {
   }, [queryClient]);
 
   const handleExportExcel = async () => {
+    if (!canExportReports) {
+      toast.error("Access denied: Reports export is restricted to IT Admin and HOD roles.");
+      return;
+    }
     toast.loading("Generating Excel report...", { id: "excel-export" });
     try {
+      const allowedLocIds = new Set(userHeaderLocations.map((l) => l.id));
+      const allowedPlIds = new Set(
+        userHeaderLocations.flatMap((l) => getUserPlants(l.id, user?.email, role).map((p) => p.id)),
+      );
+
       const [invRes, poRes, fabRes] = await Promise.all([
         supabase.from("inventory_view").select("*").order("name"),
-        supabase.from("po_summary_view").select("*").order("po_date", { ascending: false }),
-        supabase.from("fabrications").select("id, fab_date, product_quantity, supervisor_name, remarks, products(name), departments(name)").order("fab_date", { ascending: false }),
+        supabase.from("purchase_orders").select("id, po_date, po_number, supplier_name, material_id, po_quantity, remarks, materials(name, uom), purchase_invoices(received_quantity)").order("po_date", { ascending: false }),
+        supabase.from("fabrications").select("id, fab_date, product_quantity, supervisor_name, remarks, products(name), departments(name), fabrication_materials(material_id, total_quantity)").order("fab_date", { ascending: false }),
       ]);
 
-      const inventoryList = invRes.data ?? [];
-      const purchaseList = poRes.data ?? [];
-      const fabList = fabRes.data ?? [];
+      const rawInv = invRes.data ?? [];
+      const rawPOs = (poRes.data ?? []).filter((p: any) => {
+        const loc = parseLocationFromRemarks(p.remarks, locations);
+        if (!hasGlobal) {
+          if (!loc.locationId || !allowedLocIds.has(loc.locationId)) return false;
+          if (loc.plantId && allowedPlIds.size > 0 && !allowedPlIds.has(loc.plantId)) return false;
+        }
+        if (selectedLocationId !== "ALL" && loc.locationId !== selectedLocationId) return false;
+        if (selectedPlantId !== "ALL" && loc.plantId !== selectedPlantId) return false;
+        return true;
+      });
+      const fabList = (fabRes.data ?? []).filter((f: any) => {
+        const loc = parseLocationFromRemarks(f.remarks, locations);
+        if (!hasGlobal) {
+          if (!loc.locationId || !allowedLocIds.has(loc.locationId)) return false;
+          if (loc.plantId && allowedPlIds.size > 0 && !allowedPlIds.has(loc.plantId)) return false;
+        }
+        if (selectedLocationId !== "ALL" && loc.locationId !== selectedLocationId) return false;
+        if (selectedPlantId !== "ALL" && loc.plantId !== selectedPlantId) return false;
+        return true;
+      });
+
+      const purchaseList = rawPOs.map((p: any) => {
+        const invs = Array.isArray(p.purchase_invoices) ? p.purchase_invoices : [];
+        const rec = invs.reduce((s: number, i: any) => s + Number(i.received_quantity || 0), 0);
+        const ord = Number(p.po_quantity || 0);
+        return {
+          po_date: p.po_date,
+          po_number: p.po_number,
+          supplier_name: p.supplier_name,
+          material_name: p.materials?.name || "",
+          po_quantity: ord,
+          received_quantity: rec,
+          pending_quantity: Math.max(0, ord - rec),
+        };
+      });
+
+      const needsLocScope = !hasGlobal || selectedLocationId !== "ALL" || selectedPlantId !== "ALL";
+      const inventoryList = !needsLocScope
+        ? rawInv
+        : (() => {
+            const pMap: Record<string, number> = {};
+            const cMap: Record<string, number> = {};
+            rawPOs.forEach((p: any) => {
+              const invs = Array.isArray(p.purchase_invoices) ? p.purchase_invoices : [];
+              const rec = invs.reduce((s: number, i: any) => s + Number(i.received_quantity || 0), 0);
+              if (p.material_id) pMap[p.material_id] = (pMap[p.material_id] || 0) + rec;
+            });
+            fabList.forEach((f: any) => {
+              const fms = Array.isArray(f.fabrication_materials) ? f.fabrication_materials : [];
+              fms.forEach((fm: any) => {
+                if (fm.material_id) cMap[fm.material_id] = (cMap[fm.material_id] || 0) + Number(fm.total_quantity || 0);
+              });
+            });
+            return rawInv.map((r: any) => {
+              const tp = r.material_id ? (pMap[r.material_id] ?? 0) : 0;
+              const tc = r.material_id ? (cMap[r.material_id] ?? 0) : 0;
+              const cs = Math.max(0, tp - tc);
+              const ms = Number(r.minimum_stock ?? 0);
+              return {
+                ...r,
+                total_purchased: tp,
+                total_consumed: tc,
+                current_stock: cs,
+                status: cs < ms * 0.5 ? "critical" : cs < ms ? "low" : "healthy",
+              };
+            });
+          })();
 
       const dateStr = format(new Date(), "yyyy-MM-dd HH:mm");
       const locLabel = activeLocation ? activeLocation.name : "All Locations";
@@ -345,10 +455,18 @@ export function AppShell({ children }: { children: ReactNode }) {
               <select
                 value={selectedLocationId}
                 onChange={(e) => setSelectedLocationId(e.target.value)}
-                className="bg-white/15 hover:bg-white/20 text-white text-xs font-bold rounded-lg px-2.5 py-1.5 border border-white/25 focus:outline-none focus:ring-2 focus:ring-white/50 cursor-pointer max-w-[150px] sm:max-w-[180px] truncate"
+                disabled={!hasGlobal && userHeaderLocations.length <= 1}
+                className="bg-white/15 hover:bg-white/20 disabled:opacity-80 text-white text-xs font-bold rounded-lg px-2.5 py-1.5 border border-white/25 focus:outline-none focus:ring-2 focus:ring-white/50 cursor-pointer max-w-[150px] sm:max-w-[180px] truncate"
                 title="Select Active Location"
               >
-                <option value="ALL" className="text-slate-900 font-bold">📍 All Locations</option>
+                {(hasGlobal || userHeaderLocations.length > 1) && (
+                  <option value="ALL" className="text-slate-900 font-bold">
+                    {hasGlobal ? "📍 All Locations" : "📍 Assigned Locations"}
+                  </option>
+                )}
+                {userHeaderLocations.length === 0 && (
+                  <option value="ALL" className="text-slate-900 font-bold">📍 No Location Assigned</option>
+                )}
                 {userHeaderLocations.map((loc) => (
                   <option key={loc.id} value={loc.id} className="text-slate-900">
                     📍 {loc.name}
@@ -362,10 +480,18 @@ export function AppShell({ children }: { children: ReactNode }) {
               <select
                 value={selectedPlantId}
                 onChange={(e) => setSelectedPlantId(e.target.value)}
-                className="bg-white/15 hover:bg-white/20 text-white text-xs font-bold rounded-lg px-2.5 py-1.5 border border-white/25 focus:outline-none focus:ring-2 focus:ring-white/50 cursor-pointer max-w-[160px] sm:max-w-[210px] truncate"
+                disabled={!hasGlobal && userHeaderPlants.length <= 1}
+                className="bg-white/15 hover:bg-white/20 disabled:opacity-80 text-white text-xs font-bold rounded-lg px-2.5 py-1.5 border border-white/25 focus:outline-none focus:ring-2 focus:ring-white/50 cursor-pointer max-w-[160px] sm:max-w-[210px] truncate"
                 title="Select Active Plant within Location"
               >
-                <option value="ALL" className="text-slate-900 font-bold">🏭 All Plants</option>
+                {(hasGlobal || userHeaderPlants.length > 1) && (
+                  <option value="ALL" className="text-slate-900 font-bold">
+                    {hasGlobal ? "🏭 All Plants" : "🏭 Assigned Plants"}
+                  </option>
+                )}
+                {userHeaderPlants.length === 0 && (
+                  <option value="ALL" className="text-slate-900 font-bold">🏭 No Plant Assigned</option>
+                )}
                 {userHeaderPlants.map((plant) => (
                   <option key={plant.id} value={plant.id} className="text-slate-900">
                     🏭 {plant.name} ({plant.code})
@@ -375,14 +501,16 @@ export function AppShell({ children }: { children: ReactNode }) {
             </div>
 
             {/* Action Buttons */}
-            <Button
-              size="sm"
-              className="bg-[#2ea052] hover:bg-[#278d47] text-white text-xs font-semibold h-8 px-2.5 gap-1 shadow-sm hidden md:inline-flex"
-              onClick={handleExportExcel}
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5" />
-              Excel ▾
-            </Button>
+            {canExportReports && (
+              <Button
+                size="sm"
+                className="bg-[#2ea052] hover:bg-[#278d47] text-white text-xs font-semibold h-8 px-2.5 gap-1 shadow-sm hidden md:inline-flex"
+                onClick={handleExportExcel}
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                Excel ▾
+              </Button>
+            )}
 
             <Button
               size="sm"

@@ -19,23 +19,41 @@ export const listAdminUsers = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await assertAdmin(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: profiles, error: pErr } = await supabaseAdmin
-      .from("profiles")
-      .select("id, full_name, email, active, created_at")
-      .order("created_at", { ascending: false });
-    if (pErr) throw new Error(pErr.message);
-    const { data: roles, error: rErr } = await supabaseAdmin
-      .from("user_roles")
-      .select("user_id, role");
-    if (rErr) throw new Error(rErr.message);
+    const [usersRes, profilesRes, rolesRes] = await Promise.all([
+      supabaseAdmin.auth.admin.listUsers({ perPage: 1000 }),
+      supabaseAdmin.from("profiles").select("id, full_name, email, created_at"),
+      supabaseAdmin.from("user_roles").select("user_id, role"),
+    ]);
+    if (usersRes.error) throw new Error(usersRes.error.message);
+    if (rolesRes.error) throw new Error(rolesRes.error.message);
+
+    const profileMap = new Map<string, { full_name: string | null; email: string | null; created_at: string }>();
+    (profilesRes.data ?? []).forEach((p) => {
+      profileMap.set(p.id, p);
+    });
 
     const roleMap = new Map<string, string>();
-    (roles ?? []).forEach((r) => {
+    (rolesRes.data ?? []).forEach((r) => {
       const cur = roleMap.get(r.user_id);
       const pri = (x: string) => (x === "it_admin" ? 1 : x === "hod" ? 2 : 3);
       if (!cur || pri(r.role) < pri(cur)) roleMap.set(r.user_id, r.role);
     });
-    return (profiles ?? []).map((p) => ({ ...p, role: roleMap.get(p.id) ?? null }));
+
+    return (usersRes.data?.users ?? [])
+      .map((u) => {
+        const prof = profileMap.get(u.id);
+        const bannedUntil = (u as any).banned_until ? new Date((u as any).banned_until).getTime() : 0;
+        const isBanned = bannedUntil > Date.now();
+        return {
+          id: u.id,
+          full_name: prof?.full_name ?? (u.user_metadata?.full_name as string | undefined) ?? u.email ?? null,
+          email: u.email ?? prof?.email ?? null,
+          active: !isBanned,
+          created_at: prof?.created_at ?? u.created_at,
+          role: roleMap.get(u.id) ?? null,
+        };
+      })
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
   });
 
 export const createAdminUser = createServerFn({ method: "POST" })
@@ -62,7 +80,7 @@ export const createAdminUser = createServerFn({ method: "POST" })
     if (delErr) throw new Error(delErr.message);
     const { error: insErr } = await supabaseAdmin.from("user_roles").insert({ user_id: uid, role: data.role });
     if (insErr) throw new Error(insErr.message);
-    await supabaseAdmin.from("profiles").update({ full_name: data.full_name, email: data.email, active: true }).eq("id", uid);
+    await supabaseAdmin.from("profiles").upsert({ id: uid, full_name: data.full_name, email: data.email });
     return { id: uid };
   });
 
@@ -80,10 +98,15 @@ export const updateAdminUser = createServerFn({ method: "POST" })
     await assertAdmin(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     if (data.full_name !== undefined || data.active !== undefined) {
-      const patch: { full_name?: string; active?: boolean } = {};
-      if (data.full_name !== undefined) patch.full_name = data.full_name;
-      if (data.active !== undefined) patch.active = data.active;
-      const { error } = await supabaseAdmin.from("profiles").update(patch).eq("id", data.id);
+      const authPatch: { user_metadata?: { full_name: string }; ban_duration?: string } = {};
+      if (data.full_name !== undefined) {
+        authPatch.user_metadata = { full_name: data.full_name };
+        await supabaseAdmin.from("profiles").update({ full_name: data.full_name }).eq("id", data.id);
+      }
+      if (data.active !== undefined) {
+        authPatch.ban_duration = data.active ? "none" : "876000h";
+      }
+      const { error } = await supabaseAdmin.auth.admin.updateUserById(data.id, authPatch);
       if (error) throw new Error(error.message);
     }
     if (data.role !== undefined) {

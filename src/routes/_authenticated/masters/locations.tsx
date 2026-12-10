@@ -22,10 +22,15 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useLocationPlant, LocationItem, PlantItem } from "@/lib/location-context";
+import { RequireRole } from "@/components/require-role";
 
 export const Route = createFileRoute("/_authenticated/masters/locations")({
   head: () => ({ meta: [{ title: "Locations & Plants Master — FEMS" }] }),
-  component: LocationsPage,
+  component: () => (
+    <RequireRole allowedRoles={["it_admin"]}>
+      <LocationsPage />
+    </RequireRole>
+  ),
 });
 
 const PLANT_TYPES = [

@@ -14,13 +14,34 @@ import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
 
 import { getMaterialUnitWeight, formatSmartWeight } from "@/lib/material-weights";
+import { RequireRole } from "@/components/require-role";
+import { useSession } from "@/hooks/useSession";
+import { useRole } from "@/hooks/useRole";
+import { useLocationPlant } from "@/lib/location-context";
+import { parseLocationFromRemarks } from "@/routes/_authenticated/purchase";
 
 export const Route = createFileRoute("/_authenticated/gap")({
   head: () => ({ meta: [{ title: "Gap Verification — FEMS" }] }),
-  component: GapPage,
+  component: () => (
+    <RequireRole allowedRoles={["it_admin", "hod"]}>
+      <GapPage />
+    </RequireRole>
+  ),
 });
 
 function GapPage() {
+  const { user } = useSession();
+  const { data: role } = useRole(user?.id, user?.email);
+  const isAdmin = role === "it_admin";
+  const { locations, selectedLocationId, selectedPlantId, getUserLocations, getUserPlants, hasGlobalLocationAccess } = useLocationPlant();
+  const hasGlobal = hasGlobalLocationAccess(user?.email, role);
+  const userLocations = useMemo(() => getUserLocations(user?.email, role), [getUserLocations, user?.email, role, locations]);
+  const allowedLocationIds = useMemo(() => new Set(userLocations.map((l) => l.id)), [userLocations]);
+  const allowedPlantIds = useMemo(
+    () => new Set(userLocations.flatMap((l) => getUserPlants(l.id, user?.email, role).map((p) => p.id))),
+    [userLocations, getUserPlants, user?.email, role],
+  );
+
   const [q, setQ] = useState("");
   const [filterTab, setFilterTab] = useState<"all" | "gap" | "matched" | "shortage">("all");
   const [viewMode, setViewMode] = useState<"units" | "weight">("units");
@@ -50,17 +71,61 @@ function GapPage() {
     queryFn: async () => (await supabase.from("inventory_view").select("*").order("name")).data ?? [],
   });
 
+  const locationPOs = useQuery({
+    queryKey: ["inventory_location_pos"],
+    queryFn: async () => (await supabase.from("purchase_orders").select("id, material_id, remarks, purchase_invoices(received_quantity)")).data ?? [],
+  });
+
+  const locationFabs = useQuery({
+    queryKey: ["inventory_location_fabs"],
+    queryFn: async () => (await supabase.from("fabrications").select("id, remarks, fabrication_materials(material_id, total_quantity)")).data ?? [],
+  });
+
+  const isLocationFiltered = !hasGlobal || selectedLocationId !== "ALL" || selectedPlantId !== "ALL";
   const rawList = inv.data ?? [];
 
   const rows = useMemo(() => {
-    return rawList.map((r) => {
+    const locPurchasedMap: Record<string, number> = {};
+    const locConsumedMap: Record<string, number> = {};
+
+    if (isLocationFiltered) {
+      (locationPOs.data ?? []).forEach((p: any) => {
+        const loc = parseLocationFromRemarks(p.remarks, locations);
+        if (!hasGlobal) {
+          if (!loc.locationId || !allowedLocationIds.has(loc.locationId)) return;
+          if (loc.plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(loc.plantId)) return;
+        }
+        if (selectedLocationId !== "ALL" && loc.locationId !== selectedLocationId) return;
+        if (selectedPlantId !== "ALL" && loc.plantId !== selectedPlantId) return;
+        const rQty = (Array.isArray(p.purchase_invoices) ? p.purchase_invoices : []).reduce(
+          (s: number, iv: any) => s + Number(iv.received_quantity || 0),
+          0,
+        );
+        if (p.material_id) locPurchasedMap[p.material_id] = (locPurchasedMap[p.material_id] || 0) + rQty;
+      });
+
+      (locationFabs.data ?? []).forEach((f: any) => {
+        const loc = parseLocationFromRemarks(f.remarks, locations);
+        if (!hasGlobal) {
+          if (!loc.locationId || !allowedLocationIds.has(loc.locationId)) return;
+          if (loc.plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(loc.plantId)) return;
+        }
+        if (selectedLocationId !== "ALL" && loc.locationId !== selectedLocationId) return;
+        if (selectedPlantId !== "ALL" && loc.plantId !== selectedPlantId) return;
+        (Array.isArray(f.fabrication_materials) ? f.fabrication_materials : []).forEach((fm: any) => {
+          if (fm.material_id) locConsumedMap[fm.material_id] = (locConsumedMap[fm.material_id] || 0) + Number(fm.total_quantity || 0);
+        });
+      });
+    }
+
+    return rawList.map((r: any) => {
       const unitWeight = getMaterialUnitWeight(r);
-      const purchasedQty = Number(r.total_purchased ?? 0);
-      const consumedQty = Number(r.total_consumed ?? 0);
+      const purchasedQty = isLocationFiltered && r.material_id ? (locPurchasedMap[r.material_id] ?? 0) : Number(r.total_purchased ?? 0);
+      const consumedQty = isLocationFiltered && r.material_id ? (locConsumedMap[r.material_id] ?? 0) : Number(r.total_consumed ?? 0);
       const systemExpected = purchasedQty - consumedQty;
       const key = r.material_id || r.code || r.id;
       const auditData = auditCounts[key] || auditCounts[r.code];
-      const actual = auditData !== undefined ? auditData.count : Number(r.current_stock ?? 0);
+      const actual = auditData !== undefined ? auditData.count : systemExpected;
       const remark = auditData?.remark ?? "";
 
       const gap = actual - systemExpected;
@@ -95,7 +160,7 @@ function GapPage() {
         remark,
       };
     });
-  }, [rawList, auditCounts]);
+  }, [rawList, auditCounts, isLocationFiltered, hasGlobal, allowedLocationIds, allowedPlantIds, selectedLocationId, selectedPlantId, locationPOs.data, locationFabs.data, locations]);
 
   const filteredRows = useMemo(() => {
     return rows.filter((r) => {
@@ -211,9 +276,11 @@ function GapPage() {
         description="Physical stock reconciliation. Compares theoretical ledger stock (Purchased − Consumed) with actual counted stock."
         actions={
           <div className="flex gap-2">
-            <Button variant="outline" size="sm" onClick={handleResetAudits} title="Reset custom audit inputs" className="h-8 text-xs font-semibold">
-              <RefreshCw className="h-3.5 w-3.5 mr-1" /> Reset Audit
-            </Button>
+            {isAdmin && (
+              <Button variant="outline" size="sm" onClick={handleResetAudits} title="Reset custom audit inputs" className="h-8 text-xs font-semibold">
+                <RefreshCw className="h-3.5 w-3.5 mr-1" /> Reset Audit
+              </Button>
+            )}
             <Button variant="outline" size="sm" onClick={exportCSV} disabled={filteredRows.length === 0} className="h-8 text-xs font-semibold">
               <Download className="h-3.5 w-3.5 mr-1" /> Export Audit CSV
             </Button>
@@ -382,7 +449,7 @@ function GapPage() {
                 <th className="text-right px-4 py-3">Gap %</th>
                 <th className="text-left px-4 py-3">Status</th>
                 <th className="text-left px-4 py-3">Audit Remarks</th>
-                <th className="w-12 text-center px-4 py-3">Action</th>
+                {isAdmin && <th className="w-12 text-center px-4 py-3">Action</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -555,16 +622,18 @@ function GapPage() {
                   <td className="px-4 py-3 text-xs text-slate-600 max-w-[200px] truncate" title={r.remark}>
                     {r.remark || <span className="text-slate-300 italic">No notes</span>}
                   </td>
-                  <td className="px-4 py-3 text-center">
-                    <Button variant="ghost" size="icon" className="h-8 w-8 text-indigo-600 hover:bg-indigo-50" onClick={() => handleOpenEdit(r)} title="Audit Physical Count">
-                      <Edit2 className="h-3.5 w-3.5" />
-                    </Button>
-                  </td>
+                  {isAdmin && (
+                    <td className="px-4 py-3 text-center">
+                      <Button variant="ghost" size="icon" className="h-8 w-8 text-indigo-600 hover:bg-indigo-50" onClick={() => handleOpenEdit(r)} title="Audit Physical Count">
+                        <Edit2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </td>
+                  )}
                 </tr>
               ))}
               {filteredRows.length === 0 && (
                 <tr>
-                  <td colSpan={10} className="text-center py-12 text-slate-400 font-medium">
+                  <td colSpan={isAdmin ? 10 : 9} className="text-center py-12 text-slate-400 font-medium">
                     No items match the reconciliation filters.
                   </td>
                 </tr>

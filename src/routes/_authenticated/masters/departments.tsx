@@ -11,6 +11,7 @@ import { Plus, Trash2, Building2, Search, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
+import { RequireRole } from "@/components/require-role";
 
 const STANDARD_MANUFACTURING_DEPTS = [
   { name: "Fabrication", description: "Sheet Metal Cutting, Bending, Welding & Structural Fabrication" },
@@ -31,7 +32,11 @@ const STANDARD_MANUFACTURING_DEPTS = [
 
 export const Route = createFileRoute("/_authenticated/masters/departments")({
   head: () => ({ meta: [{ title: "Departments Master — FEMS" }] }),
-  component: DeptPage,
+  component: () => (
+    <RequireRole allowedRoles={["it_admin"]}>
+      <DeptPage />
+    </RequireRole>
+  ),
 });
 
 function DeptPage() {

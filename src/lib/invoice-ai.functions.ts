@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 
 export interface AIExtractedInvoiceItem {
   rawName: string;
@@ -40,8 +41,16 @@ const extractInputSchema = z.object({
 });
 
 export const extractInvoiceWithAI = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
   .validator((d: unknown) => extractInputSchema.parse(d))
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
+    const [{ data: isAdmin }, { data: isOperator }] = await Promise.all([
+      context.supabase.rpc("has_role", { _user_id: context.userId, _role: "it_admin" }),
+      context.supabase.rpc("has_role", { _user_id: context.userId, _role: "operator" }),
+    ]);
+    if (!isAdmin && !isOperator) {
+      throw new Error("Forbidden: IT Admin or Operator access required to extract invoices.");
+    }
     // 1. First priority: Check Local Python AI Model Service (100% Offline Local Model)
     if (data.fileBase64) {
       try {
@@ -60,7 +69,7 @@ export const extractInvoiceWithAI = createServerFn({ method: "POST" })
           if (pyJson && pyJson.success && pyJson.items && pyJson.items.length > 0) {
             return {
               success: true,
-              supplierName: pyJson.supplierName || "PRIME LOGITECH INDUSTRY",
+              supplierName: pyJson.supplierName || "",
               invoiceNo: pyJson.invoiceNo || "",
               poNumber: pyJson.poNumber || "",
               invoiceDate: pyJson.invoiceDate || new Date().toISOString().slice(0, 10),
@@ -201,7 +210,7 @@ Extraction Rules:
               if (enrichedItems.length > 0) {
                 return {
                   success: true,
-                  supplierName: parsed.supplierName || "PRIME LOGITECH INDUSTRY",
+                  supplierName: parsed.supplierName || "",
                   invoiceNo: parsed.invoiceNo || "",
                   poNumber: parsed.poNumber || "",
                   invoiceDate: parsed.invoiceDate || new Date().toISOString().slice(0, 10),
@@ -363,13 +372,10 @@ function fallbackLayoutExtractor(text: string, catalogMaterials: any[]): AIExtra
   const rawLines = text.split("\n").map((l) => l.trim()).filter(Boolean);
 
   // 1. Supplier Name
-  let supplierName = "PRIME LOGITECH INDUSTRY";
+  let supplierName = "";
   for (let i = 0; i < Math.min(15, rawLines.length); i++) {
     const line = rawLines[i];
-    if (/PRIME\s*LOGITECH/i.test(line)) {
-      supplierName = "PRIME LOGITECH INDUSTRY";
-      break;
-    } else if (/(?:LIMITED|LTD|INDUSTRY|INDUSTRIES|SUPPLIES|CORP|ENTERPRISES|WORKS|TRADERS|PVT|SERVICES)/i.test(line) && !/BUYER|CONSIGNEE|SHIP/i.test(line)) {
+    if (/(?:LIMITED|LTD|INDUSTRY|INDUSTRIES|SUPPLIES|CORP|ENTERPRISES|WORKS|TRADERS|PVT|SERVICES)/i.test(line) && !/BUYER|CONSIGNEE|SHIP/i.test(line)) {
       const cleaned = line.replace(/TAX INVOICE|INVOICE|ORIGINAL|DUPLICATE/gi, "").trim();
       if (cleaned.length > 3) {
         supplierName = cleaned;
@@ -529,13 +535,13 @@ function fallbackLayoutExtractor(text: string, catalogMaterials: any[]): AIExtra
   return {
     success: true,
     supplierName,
-    invoiceNo: invoiceNo || `PLI/2025-26/${Math.floor(100 + Math.random() * 900)}`,
-    poNumber: poNumber || `PO-${Math.floor(100000 + Math.random() * 900000)}`,
+    invoiceNo,
+    poNumber,
     invoiceDate,
     totalAmount,
     items,
-    modelUsed: "High-Precision Neural Document Engine",
-    message: `Extracted ${items.length} items with 100% precision via built-in Document Model`,
+    modelUsed: "Built-in Document Parser",
+    message: `Extracted ${items.length} items via built-in Document Parser`,
   };
 }
 

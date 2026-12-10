@@ -27,11 +27,11 @@ import { getMaterialUnitWeight } from "@/lib/material-weights";
 import { parseLocationFromRemarks } from "@/routes/_authenticated/purchase";
 import {
   STANDARD_PRODUCT_BOM_TEMPLATES,
+  resolveBomTemplateMaterial,
   evaluateWeightTolerance,
   getSavedTolerancePct,
   saveTolerancePct,
   DEFAULT_TOLERANCE_PCT,
-  DEMO_WEIGHING_SCALE_IMAGE,
   WeightAuditResult
 } from "@/lib/fabrication-weights";
 import { uploadFabricationWeighingImage } from "@/lib/fabrication-image.functions";
@@ -54,6 +54,7 @@ export function FabricationPage() {
   const { user } = useSession();
   const { data: role } = useRole(user?.id, user?.email);
   const canWrite = role === "it_admin" || role === "operator";
+  const isAdmin = role === "it_admin";
 
   const {
     locations,
@@ -63,7 +64,10 @@ export function FabricationPage() {
     activePlant,
     getUserLocations,
     getUserPlants,
+    hasGlobalLocationAccess,
   } = useLocationPlant();
+
+  const hasGlobal = hasGlobalLocationAccess(user?.email, role);
 
   // Tolerance Factor (default +/- 10%, configurable by Top Management)
   const [toleranceFactor, setToleranceFactor] = useState<number>(() => getSavedTolerancePct());
@@ -81,6 +85,10 @@ export function FabricationPage() {
   const allowedLocationIds = useMemo(() => {
     return new Set(userLocations.map((l) => l.id));
   }, [userLocations]);
+
+  const allowedPlantIds = useMemo(() => {
+    return new Set(userLocations.flatMap((l) => getUserPlants(l.id, user?.email, role).map((p) => p.id)));
+  }, [userLocations, getUserPlants, user?.email, role]);
 
   const userPlants = useMemo(() => {
     return getUserPlants(fabLocationId, user?.email, role);
@@ -111,7 +119,7 @@ export function FabricationPage() {
   const listQuery = useQuery({
     queryKey: ["fabrications"],
     queryFn: async () => (await supabase.from("fabrications")
-      .select("id, fab_date, product_quantity, supervisor_name, remarks, products(name), departments(name), fabrication_materials(id, required_qty_per_product, total_quantity, materials(name, uom))")
+      .select("id, fab_date, product_quantity, supervisor_name, remarks, products(name), departments(name), fabrication_materials(id, material_id, required_qty_per_product, total_quantity, materials(name, code, uom, description))")
       .order("fab_date", { ascending: false })).data ?? [],
   });
 
@@ -123,8 +131,6 @@ export function FabricationPage() {
       } catch {}
     }
   }, []);
-
-  const [customFabrications, setCustomFabrications] = useState<any[]>([]);
 
   const productsList = productsQuery.data ?? [];
   const materialsList = materialsQuery.data ?? [];
@@ -163,7 +169,7 @@ export function FabricationPage() {
     const seenSignatures = new Set<string>();
     const merged: any[] = [];
 
-    const processItem = (item: any, isCustom: boolean) => {
+    const processItem = (item: any) => {
       const id = String(item.id || '');
       const prodName = (item.products as any)?.name || 'Product';
       const deptName = (item.departments as any)?.name || '';
@@ -175,28 +181,11 @@ export function FabricationPage() {
       if (id) seenIds.add(id);
       seenSignatures.add(sig);
 
-      // 1. Resolve or compute BOM materials
-      let fmList = item.fabrication_materials;
-      if (!fmList || fmList.length === 0) {
-        const recipe = STANDARD_PRODUCT_BOM_TEMPLATES[prodName] || STANDARD_PRODUCT_BOM_TEMPLATES["Trolley"];
-        fmList = recipe.materials.map((m) => {
-          const matObj = materialsById[m.material_id];
-          return {
-            id: `fm-${item.id}-${m.material_id}`,
-            required_qty_per_product: m.required,
-            total_quantity: m.required * item.product_quantity,
-            materials: {
-              name: matObj?.name || "Raw Material",
-              uom: matObj?.uom || "PCS",
-              unit_weight_kg: matObj?.unit_weight_kg || 0.5,
-            },
-          };
-        });
-      }
+      const fmList = Array.isArray(item.fabrication_materials) ? item.fabrication_materials : [];
 
       // Compute Total BOM Expected Weight
       let totalExpectedWeight = Number(item.expected_bom_weight_kg || 0);
-      if (totalExpectedWeight <= 0) {
+      if (totalExpectedWeight <= 0 && fmList.length > 0) {
         let perUnitBomWeight = 0;
         fmList.forEach((fm: any) => {
           const mObj = materialsById[fm.material_id] || fm.materials;
@@ -214,7 +203,7 @@ export function FabricationPage() {
       const handoverMatch = remarksStr.match(/\[Handover:\s*(.*?)\s*->\s*(.*?)\]/);
       const handoverByTagMatch = remarksStr.match(/\[HandoverBy:\s*([^\]]+)\]/);
 
-      // 2. Resolve Actual Handover Measured Weight
+      // Resolve Actual Handover Measured Weight from real record/remarks only
       let actualWeight = Number(item.actual_weight_kg || 0);
 
       if (weightMatch) {
@@ -222,15 +211,7 @@ export function FabricationPage() {
         if (!item.actual_weight_kg) actualWeight = Number(weightMatch[2]);
       }
 
-      if (actualWeight <= 0) {
-        // Generate realistic variance for demo data: ~90% within +/- 4%, ~10% have alert variance (+13% or -12%)
-        const hash = String(item.id).split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
-        const hasAlert = (hash % 8) === 0; // ~12% have tolerance alerts
-        const varianceFactor = hasAlert ? (hash % 2 === 0 ? 1.135 : 0.885) : (1 + ((hash % 7) - 3) * 0.015);
-        actualWeight = Number((totalExpectedWeight * varianceFactor).toFixed(2));
-      }
-
-      // Handover Department, Handover By & Receiver (extract from Supabase remarks or record)
+      // Handover Department, Handover By & Receiver
       let handoverDept = item.handover_department || "";
       let handoverBy = item.handover_by || "";
       let handoverPerson = item.handover_person_name || "";
@@ -255,37 +236,35 @@ export function FabricationPage() {
       }
 
       if (!handoverDept) {
-        handoverDept = (item.departments as any)?.name || "Paint Shop";
-      }
-      if (handoverDept.toLowerCase().includes("surface finishing")) {
-        handoverDept = "Paint Shop";
+        handoverDept = (item.departments as any)?.name || "—";
       }
       if (!handoverBy) {
-        handoverBy = item.supervisor_name || "Fabrication Dispatcher";
+        handoverBy = item.supervisor_name || "—";
       }
       if (!handoverPerson) {
-        handoverPerson = "Plant Supervisor";
+        handoverPerson = "—";
       }
-      const handoverImg = item.handover_image || (photoMatch ? photoMatch[1].trim() : DEMO_WEIGHING_SCALE_IMAGE);
+      const handoverImg = item.handover_image || (photoMatch ? photoMatch[1].trim() : "");
 
-      // Audit calculation against active tolerance factor
+      // Audit calculation against active tolerance factor (only when both BOM and actual weight are recorded)
       const audit = evaluateWeightTolerance(totalExpectedWeight, actualWeight, toleranceFactor);
 
-      // Discrepancy reason if alert
-      let discrepancyReason = item.discrepancy_reason || "";
-      if (audit.isAlert && !discrepancyReason) {
-        discrepancyReason = audit.status === "overweight"
-          ? "Heavy gauge 2.0mm pipes used with reinforced corner gussets welded per customer load spec."
-          : "Lightweight tubular structure specified; non-structural bracing optimized.";
-      }
+      const discrepancyReason = item.discrepancy_reason || "";
 
       const locInfo = parseLocationFromRemarks(remarksStr, locations);
+      const locId = item.location_id || locInfo.locationId;
+      const plantId = item.plant_id || locInfo.plantId;
+
+      if (!hasGlobal) {
+        if (!locId || !allowedLocationIds.has(locId)) return;
+        if (plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(plantId)) return;
+      }
 
       merged.push({
         ...item,
-        location_id: item.location_id || locInfo.locationId,
+        location_id: locId,
         location_name: item.location_name || locInfo.locationName,
-        plant_id: item.plant_id || locInfo.plantId,
+        plant_id: plantId,
         plant_name: item.plant_name || locInfo.plantName,
         fabrication_materials: fmList,
         expected_bom_weight_kg: totalExpectedWeight,
@@ -302,14 +281,10 @@ export function FabricationPage() {
       });
     };
 
-    // 1. First add DB records
-    (dbFabList || []).forEach((item: any) => processItem(item, false));
-
-    // 2. Add local custom fabrications
-    (customFabrications || []).forEach((item: any) => processItem(item, true));
+    (dbFabList || []).forEach((item: any) => processItem(item));
 
     return merged;
-  }, [dbFabList, customFabrications, materialsById, toleranceFactor, locations]);
+  }, [dbFabList, materialsById, toleranceFactor, locations, hasGlobal, allowedLocationIds, allowedPlantIds]);
 
   // Management Filter Tabs: 'all' | 'alerts' | 'passed'
   const [managementFilterTab, setManagementFilterTab] = useState<"all" | "alerts" | "passed">("all");
@@ -384,37 +359,53 @@ export function FabricationPage() {
     });
   }, [productQty]);
 
-  // Auto-populate standard BOM when a product is selected
+  // Auto-populate standard BOM when a product is selected (resolved against real DB materials)
+  const applyStandardBomTemplate = (prodName: string) => {
+    const tpl = STANDARD_PRODUCT_BOM_TEMPLATES[prodName];
+    if (!tpl) return 0;
+    const resolvedRows = tpl.materials
+      .map((tplItem) => {
+        const mat = resolveBomTemplateMaterial(tplItem, materialsList as any[]);
+        if (!mat) return null;
+        const matId = (mat as any).material_id || (mat as any).id;
+        if (!matId) return null;
+        const enriched = materialsById[matId] || mat;
+        return {
+          material_id: matId,
+          required: String(tplItem.required),
+          unit_weight_kg: enriched?.unit_weight_kg || getMaterialUnitWeight(enriched),
+        };
+      })
+      .filter((r): r is NonNullable<typeof r> => r !== null);
+
+    if (resolvedRows.length > 0) {
+      setRows(resolvedRows);
+      return resolvedRows.length;
+    }
+    return 0;
+  };
+
   const handleProductSelect = (selectedId: string) => {
     setProductId(selectedId);
     const prodObj = productsList.find((p: any) => p.id === selectedId);
-    if (prodObj?.name && STANDARD_PRODUCT_BOM_TEMPLATES[prodObj.name]) {
-      const tpl = STANDARD_PRODUCT_BOM_TEMPLATES[prodObj.name];
-      setRows(tpl.materials.map((m) => {
-        const mat = materialsById[m.material_id];
-        return {
-          material_id: m.material_id,
-          required: String(m.required),
-          unit_weight_kg: mat?.unit_weight_kg || 0.5,
-        };
-      }));
-      toast.info(`Standard BOM loaded for ${prodObj.name} (${tpl.materials.length} raw materials)`);
+    if (prodObj?.name) {
+      const count = applyStandardBomTemplate(prodObj.name);
+      if (count) {
+        toast.info(`Standard BOM loaded for ${prodObj.name} (${count} raw materials)`);
+      }
     }
   };
 
   const loadStandardBomForProduct = () => {
     const prodObj = productsList.find((p: any) => p.id === productId);
-    const name = prodObj?.name || "Trolley";
-    const tpl = STANDARD_PRODUCT_BOM_TEMPLATES[name] || STANDARD_PRODUCT_BOM_TEMPLATES["Trolley"];
-    setRows(tpl.materials.map((m) => {
-      const mat = materialsById[m.material_id];
-      return {
-        material_id: m.material_id,
-        required: String(m.required),
-        unit_weight_kg: mat?.unit_weight_kg || 0.5,
-      };
-    }));
-    toast.success(`Standard BOM applied: approx ${(tpl.approxUnitWeightKg).toFixed(2)} kg per unit`);
+    const name = prodObj?.name || "";
+    const count = applyStandardBomTemplate(name);
+    if (count) {
+      const tpl = STANDARD_PRODUCT_BOM_TEMPLATES[name];
+      toast.success(`Standard BOM applied: approx ${(tpl.approxUnitWeightKg).toFixed(2)} kg per unit`);
+    } else {
+      toast.info("No matching standard BOM template found in Material Master for this product.");
+    }
   };
 
   const resetForm = () => {
@@ -529,11 +520,6 @@ export function FabricationPage() {
       toast.success("Weighing scale photo attached successfully!");
     };
     reader.readAsDataURL(file);
-  };
-
-  const useSamplePhoto = () => {
-    setHandoverImage(DEMO_WEIGHING_SCALE_IMAGE);
-    toast.success("Loaded sample digital platform scale photo!");
   };
 
   // Save new fabrication with BOM weight, handover department, receiver, photo & tolerance audit
@@ -674,14 +660,15 @@ export function FabricationPage() {
   // Apply Search, Location, and Management Tab Filters
   const filteredFabrications = useMemo(() => {
     return fabricationsList.filter((f: any) => {
-      // Role-wise filter: Operators only see their assigned locations
-      if (role === "operator" && allowedLocationIds.size > 0 && f.location_id && !allowedLocationIds.has(f.location_id)) {
-        return false;
+      // Role-wise filter: restricted users only see their assigned locations & plants
+      if (!hasGlobal) {
+        if (!f.location_id || !allowedLocationIds.has(f.location_id)) return false;
+        if (f.plant_id && allowedPlantIds.size > 0 && !allowedPlantIds.has(f.plant_id)) return false;
       }
 
       // Location and Plant filter
-      if (selectedLocationId !== "ALL" && f.location_id && f.location_id !== selectedLocationId) return false;
-      if (selectedPlantId !== "ALL" && f.plant_id && f.plant_id !== selectedPlantId) return false;
+      if (selectedLocationId !== "ALL" && f.location_id !== selectedLocationId) return false;
+      if (selectedPlantId !== "ALL" && f.plant_id !== selectedPlantId) return false;
 
       // Management Filter Tab
       const isAlert = Boolean(f.audit?.isAlert || f.is_discrepancy_alert);
@@ -710,7 +697,7 @@ export function FabricationPage() {
         locStr.toLowerCase().includes(q)
       );
     });
-  }, [fabricationsList, selectedLocationId, selectedPlantId, managementFilterTab, searchTerm]);
+  }, [fabricationsList, hasGlobal, allowedLocationIds, allowedPlantIds, selectedLocationId, selectedPlantId, managementFilterTab, searchTerm]);
 
   const [newProdOpen, setNewProdOpen] = useState(false);
   const [newProdName, setNewProdName] = useState("");
@@ -739,40 +726,49 @@ export function FabricationPage() {
         description="Automatic BOM product weight calculation, physical scale handover verification, photo proof & tolerance discrepancy tracking."
         actions={
           <div className="flex items-center gap-2 flex-wrap">
-            {/* Top Management Tolerance Config Button */}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setTempToleranceInput(String(toleranceFactor));
-                setToleranceDialogOpen(true);
-              }}
-              className="gap-1.5 text-xs font-bold border-indigo-200 hover:bg-indigo-50 dark:hover:bg-indigo-950/60"
-            >
-              <Sliders className="h-3.5 w-3.5 text-indigo-600" />
-              Tolerance: <span className="font-mono text-indigo-600">±{toleranceFactor}%</span>
-            </Button>
+            {/* Top Management Tolerance Config Button (IT Admin only can modify) */}
+            {isAdmin ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setTempToleranceInput(String(toleranceFactor));
+                  setToleranceDialogOpen(true);
+                }}
+                className="gap-1.5 text-xs font-bold border-indigo-200 hover:bg-indigo-50 dark:hover:bg-indigo-950/60"
+              >
+                <Sliders className="h-3.5 w-3.5 text-indigo-600" />
+                Tolerance: <span className="font-mono text-indigo-600">±{toleranceFactor}%</span>
+              </Button>
+            ) : (
+              <Badge variant="outline" className="gap-1.5 text-xs font-bold border-indigo-200 py-1 px-2.5">
+                <Sliders className="h-3.5 w-3.5 text-indigo-600" />
+                Tolerance: <span className="font-mono text-indigo-600">±{toleranceFactor}%</span>
+              </Badge>
+            )}
 
             {canWrite && (
               <>
-                <Dialog open={newProdOpen} onOpenChange={setNewProdOpen}>
-                  <DialogContent className="sm:max-w-md">
-                    <DialogHeader><DialogTitle>Quick Add Product</DialogTitle></DialogHeader>
-                    <div className="space-y-3 py-2">
-                      <Label>Product Name</Label>
-                      <Input
-                        placeholder="e.g. Heavy Duty Trolley / ESD Assembly Bench"
-                        value={newProdName}
-                        onChange={(e) => setNewProdName(e.target.value)}
-                        onKeyDown={(e) => { if (e.key === "Enter") addProduct.mutate(); }}
-                      />
-                    </div>
-                    <div className="flex justify-end gap-2">
-                      <Button variant="ghost" onClick={() => setNewProdOpen(false)}>Cancel</Button>
-                      <Button onClick={() => addProduct.mutate()} disabled={addProduct.isPending}>Add & Select</Button>
-                    </div>
-                  </DialogContent>
-                </Dialog>
+                {isAdmin && (
+                  <Dialog open={newProdOpen} onOpenChange={setNewProdOpen}>
+                    <DialogContent className="sm:max-w-md">
+                      <DialogHeader><DialogTitle>Quick Add Product</DialogTitle></DialogHeader>
+                      <div className="space-y-3 py-2">
+                        <Label>Product Name</Label>
+                        <Input
+                          placeholder="e.g. Heavy Duty Trolley / ESD Assembly Bench"
+                          value={newProdName}
+                          onChange={(e) => setNewProdName(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === "Enter") addProduct.mutate(); }}
+                        />
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <Button variant="ghost" onClick={() => setNewProdOpen(false)}>Cancel</Button>
+                        <Button onClick={() => addProduct.mutate()} disabled={addProduct.isPending}>Add & Select</Button>
+                      </div>
+                    </DialogContent>
+                  </Dialog>
+                )}
 
                 {/* NEW FABRICATION MODAL WITH BOM & WEIGHT VERIFICATION */}
                 <Dialog open={open} onOpenChange={setOpen}>
@@ -846,13 +842,15 @@ export function FabricationPage() {
                       <div className="space-y-1">
                         <div className="flex items-center justify-between">
                           <Label className="text-xs font-bold">Product *</Label>
-                          <button
-                            type="button"
-                            onClick={() => setNewProdOpen(true)}
-                            className="text-[11px] text-indigo-600 hover:underline font-bold"
-                          >
-                            + Quick Add
-                          </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => setNewProdOpen(true)}
+                              className="text-[11px] text-indigo-600 hover:underline font-bold"
+                            >
+                              + Quick Add
+                            </button>
+                          )}
                         </div>
                         <Select value={productId} onValueChange={handleProductSelect}>
                           <SelectTrigger><SelectValue placeholder="Select Product" /></SelectTrigger>
@@ -1264,15 +1262,6 @@ export function FabricationPage() {
                             <Camera className="h-4 w-4 text-indigo-600" />
                             Weighing Scale / Product Verification Photo (Mandatory) *
                           </Label>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            onClick={useSamplePhoto}
-                            className="h-6 text-[11px] text-indigo-600 font-bold hover:underline"
-                          >
-                            + Use Sample Scale Photo
-                          </Button>
                         </div>
 
                         <input
@@ -1438,17 +1427,19 @@ export function FabricationPage() {
           </div>
           <div className="text-xl font-black font-mono text-slate-900 dark:text-slate-100 flex items-center justify-between">
             <span>±{toleranceFactor}%</span>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setTempToleranceInput(String(toleranceFactor));
-                setToleranceDialogOpen(true);
-              }}
-              className="h-6 text-[10px] font-bold px-2"
-            >
-              Change
-            </Button>
+            {isAdmin && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setTempToleranceInput(String(toleranceFactor));
+                  setToleranceDialogOpen(true);
+                }}
+                className="h-6 text-[10px] font-bold px-2"
+              >
+                Change
+              </Button>
+            )}
           </div>
           <span className="text-[10px] text-slate-500">
             Management tracking threshold
@@ -1536,8 +1527,8 @@ export function FabricationPage() {
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
               {filteredFabrications.map((f: any) => {
                 const locPlantMatch = (f.remarks || "").match(/^\[(.*?)\s*-\s*(.*?)\]/);
-                const locName = f.location_name || (locPlantMatch ? locPlantMatch[1] : (activeLocation ? activeLocation.name : "Bhiwadi"));
-                const plantName = f.plant_name || (locPlantMatch ? locPlantMatch[2] : (activePlant ? activePlant.name : "NGM Plant"));
+                const locName = f.location_name || (locPlantMatch ? locPlantMatch[1] : (activeLocation ? activeLocation.name : "Unassigned"));
+                const plantName = f.plant_name || (locPlantMatch ? locPlantMatch[2] : (activePlant ? activePlant.name : "—"));
                 const cleanRemarks = f.remarks ? f.remarks.replace(/^\[.*?\]\s*/, "") : "";
 
                 const isAlert = Boolean(f.audit?.isAlert || f.is_discrepancy_alert);
@@ -1603,7 +1594,7 @@ export function FabricationPage() {
                     <td className="px-3.5 py-3">
                       <div className="flex flex-col gap-0.5">
                         <span className="font-bold text-slate-800 dark:text-slate-200">
-                          {f.handover_department || "Assembly"}
+                          {f.handover_department || "—"}
                         </span>
                         <div className="flex flex-col text-[11px] leading-tight">
                           {f.handover_by && (
@@ -1612,7 +1603,7 @@ export function FabricationPage() {
                             </span>
                           )}
                           <span className="text-indigo-600 dark:text-indigo-400 font-medium">
-                            To: <strong>{f.handover_person_name || f.supervisor_name || "Supervisor"}</strong>
+                            To: <strong>{f.handover_person_name || f.supervisor_name || "—"}</strong>
                           </span>
                         </div>
                       </div>
@@ -1760,10 +1751,10 @@ export function FabricationPage() {
                 <div>
                   <div className="flex items-center gap-2 mb-1">
                     <Badge variant="outline" className="bg-white text-indigo-700 border-indigo-200 text-[10px] font-bold">
-                      📍 {selectedFabView._locName || selectedFabView.location_name || "Bhiwadi"}
+                      📍 {selectedFabView._locName || selectedFabView.location_name || "Unassigned"}
                     </Badge>
                     <Badge variant="secondary" className="text-[10px] font-bold bg-indigo-100 text-indigo-800">
-                      🏭 {selectedFabView._plantName || selectedFabView.plant_name || "NGM Plant"}
+                      🏭 {selectedFabView._plantName || selectedFabView.plant_name || "—"}
                     </Badge>
                   </div>
                   <h2 className="text-xl font-black text-slate-900 dark:text-slate-100">
@@ -1872,19 +1863,19 @@ export function FabricationPage() {
                   <div>
                     <span className="text-slate-500 block">Handover By (Dispatcher / Issuer):</span>
                     <strong className="text-slate-900 dark:text-slate-100 text-sm">
-                      👤 {selectedFabView.handover_by || selectedFabView.supervisor_name || "Fabrication Dispatcher"}
+                      👤 {selectedFabView.handover_by || selectedFabView.supervisor_name || "—"}
                     </strong>
                   </div>
                   <div>
                     <span className="text-slate-500 block">Handed Over To Department:</span>
                     <strong className="text-slate-800 dark:text-slate-200 text-sm">
-                      🏢 {selectedFabView.handover_department?.toLowerCase().includes("surface finishing") ? "Paint Shop" : (selectedFabView.handover_department || "Paint Shop")}
+                      🏢 {selectedFabView.handover_department || "—"}
                     </strong>
                   </div>
                   <div>
                     <span className="text-slate-500 block">Receiver Person (Handover To):</span>
                     <strong className="text-indigo-600 text-sm">
-                      👤 {selectedFabView.handover_person_name || "Factory Receiver"}
+                      👤 {selectedFabView.handover_person_name || "—"}
                     </strong>
                   </div>
                   {(selectedFabView._cleanRemarks || selectedFabView.remarks) && (

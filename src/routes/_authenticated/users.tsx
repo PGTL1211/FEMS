@@ -29,7 +29,7 @@ import {
   listAdminUsers, createAdminUser, updateAdminUser, deleteAdminUser,
 } from "@/lib/admin-users.functions";
 import { useLocationPlant } from "@/lib/location-context";
-import { supabase } from "@/integrations/supabase/client";
+import { RequireRole } from "@/components/require-role";
 
 type AdminUserRow = {
   id: string; full_name: string | null; email: string | null;
@@ -38,11 +38,12 @@ type AdminUserRow = {
 
 export const Route = createFileRoute("/_authenticated/users")({
   head: () => ({ meta: [{ title: "User Management — FEMS" }] }),
-  component: UsersPage,
+  component: () => (
+    <RequireRole allowedRoles={["it_admin"]}>
+      <UsersPage />
+    </RequireRole>
+  ),
 });
-
-const STORAGE_KEY_ASSIGNMENTS = "fems_user_location_assignments_v2";
-const STORAGE_KEY_LOCAL_USERS = "fems_local_managed_users_v2";
 
 interface UserAssignment {
   isGlobal: boolean;
@@ -50,36 +51,8 @@ interface UserAssignment {
   plants: string[];    // Plant IDs
 }
 
-const DEFAULT_ENTERPRISE_USERS: AdminUserRow[] = [
-  {
-    id: "usr-admin-01",
-    full_name: "Software Admin (PGEL)",
-    email: "software.2040@pgel.in",
-    active: true,
-    created_at: new Date(Date.now() - 30 * 86400000).toISOString(),
-    role: "it_admin",
-  },
-  {
-    id: "usr-hod-01",
-    full_name: "HOD Innovation & Tooling",
-    email: "hod.innovation@pgelectroplast.com",
-    active: true,
-    created_at: new Date(Date.now() - 20 * 86400000).toISOString(),
-    role: "hod",
-  },
-  {
-    id: "usr-op-01",
-    full_name: "Fabrication Unit Supervisor",
-    email: "supervisor.fab@pgelectroplast.com",
-    active: true,
-    created_at: new Date(Date.now() - 10 * 86400000).toISOString(),
-    role: "operator",
-  },
-];
-
 function UsersPage() {
   const { user } = useSession();
-  const { data: myRole } = useRole(user?.id, user?.email);
   const qc = useQueryClient();
   const { locations, userAssignments, saveUserAssignments } = useLocationPlant();
 
@@ -88,63 +61,21 @@ function UsersPage() {
   const updateFn = useServerFn(updateAdminUser);
   const deleteFn = useServerFn(deleteAdminUser);
 
-  // Local persistent users backup to guarantee instant visibility
-  const [localUsers, setLocalUsers] = useState<AdminUserRow[]>(() => {
-    if (typeof window === "undefined") return DEFAULT_ENTERPRISE_USERS;
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY_LOCAL_USERS);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {
-      console.warn("Failed to load local users", e);
-    }
-    return DEFAULT_ENTERPRISE_USERS;
-  });
-
-  const saveLocalUsers = (usersList: AdminUserRow[]) => {
-    setLocalUsers(usersList);
+  // Clean up any legacy demo user cache in localStorage
+  useEffect(() => {
     if (typeof window !== "undefined") {
-      localStorage.setItem(STORAGE_KEY_LOCAL_USERS, JSON.stringify(usersList));
+      try {
+        localStorage.removeItem("fems_local_managed_users_v2");
+      } catch {}
     }
-  };
+  }, []);
 
-  // Robust query fetching from server or Supabase profiles or local storage
+  // Fetch users strictly from the server admin endpoint
   const users = useQuery({
-    queryKey: ["admin-users", localUsers],
+    queryKey: ["admin-users"],
     queryFn: async (): Promise<AdminUserRow[]> => {
-      // 1. Try server function
-      try {
-        const res = await listFn();
-        if (Array.isArray(res) && res.length > 0) {
-          return res as AdminUserRow[];
-        }
-      } catch (err) {
-        // Continue to client query
-      }
-
-      // 2. Try direct Supabase client query
-      try {
-        const [profRes, rolesRes] = await Promise.all([
-          supabase.from("profiles").select("id, full_name, email, active, created_at").order("created_at", { ascending: false }),
-          supabase.from("user_roles").select("user_id, role"),
-        ]);
-        if (profRes.data && profRes.data.length > 0) {
-          const roleMap = new Map<string, string>();
-          (rolesRes.data ?? []).forEach((r) => roleMap.set(r.user_id, r.role));
-          const dbUsers: AdminUserRow[] = profRes.data.map((p) => ({
-            ...p,
-            role: (roleMap.get(p.id) ?? (p.email?.toLowerCase().includes("pgel.in") ? "it_admin" : "operator")) as any,
-          }));
-          return dbUsers;
-        }
-      } catch (err) {
-        // Fallback to local
-      }
-
-      // 3. Fallback to local managed users
-      return localUsers;
+      const res = await listFn();
+      return (Array.isArray(res) ? res : []) as AdminUserRow[];
     },
     staleTime: 5000,
   });
@@ -154,41 +85,20 @@ function UsersPage() {
   };
 
   const getUserAssignment = (userIdOrEmail: string, role?: string | null): UserAssignment => {
+    const keyLower = userIdOrEmail.toLowerCase();
     if (userAssignments[userIdOrEmail]) return userAssignments[userIdOrEmail];
-    if (role === "it_admin" || userIdOrEmail.toLowerCase().includes("pgel.in")) {
+    if (userAssignments[keyLower]) return userAssignments[keyLower];
+    const matchedEntry = Object.entries(userAssignments).find(([k]) => k.toLowerCase() === keyLower)?.[1];
+    if (matchedEntry) return matchedEntry;
+    if (role === "it_admin") {
       return { isGlobal: true, locations: [], plants: [] };
-    }
-    // Default assignment: if locations exist, select first location
-    if (locations.length > 0) {
-      const firstLoc = locations[0];
-      return {
-        isGlobal: false,
-        locations: [firstLoc.id],
-        plants: firstLoc.plants.map((p) => p.id),
-      };
     }
     return { isGlobal: false, locations: [], plants: [] };
   };
 
   const create = useMutation({
     mutationFn: async (v: { email: string; full_name: string; role: AppRole }) => {
-      // 1. Try server function
-      try {
-        await createFn({ data: v });
-      } catch (e) {
-        console.warn("Server creation failed, updating local database", e);
-      }
-      // 2. Always persist locally
-      const newUser: AdminUserRow = {
-        id: `usr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-        email: v.email,
-        full_name: v.full_name,
-        role: v.role,
-        active: true,
-        created_at: new Date().toISOString(),
-      };
-      saveLocalUsers([newUser, ...localUsers.filter((u) => u.email !== v.email)]);
-      return newUser;
+      return await createFn({ data: v });
     },
     onSuccess: () => {
       toast.success("User created successfully!");
@@ -199,15 +109,7 @@ function UsersPage() {
 
   const update = useMutation({
     mutationFn: async (v: { id: string; full_name?: string; role?: AppRole; active?: boolean }) => {
-      try {
-        await updateFn({ data: v });
-      } catch (e) {
-        console.warn("Server update failed, updating local database", e);
-      }
-      const updated = localUsers.map((u) =>
-        u.id === v.id ? { ...u, ...v, full_name: v.full_name ?? u.full_name, role: v.role ?? u.role, active: v.active ?? u.active } : u
-      );
-      saveLocalUsers(updated);
+      return await updateFn({ data: v });
     },
     onSuccess: () => {
       toast.success("User updated successfully!");
@@ -218,12 +120,7 @@ function UsersPage() {
 
   const remove = useMutation({
     mutationFn: async (id: string) => {
-      try {
-        await deleteFn({ data: { id } });
-      } catch (e) {
-        console.warn("Server delete failed, updating local database", e);
-      }
-      saveLocalUsers(localUsers.filter((u) => u.id !== id));
+      return await deleteFn({ data: { id } });
     },
     onSuccess: () => {
       toast.success("User removed");
@@ -267,14 +164,14 @@ function UsersPage() {
     setter({ ...current, isGlobal: false, locations: nextLocs, plants: nextPlants });
   };
 
-  const rawUsersList = users.data && users.data.length > 0 ? users.data : localUsers;
+  const rawUsersList = users.data ?? [];
 
   const filteredUsers = rawUsersList.filter((u) => {
     const q = searchTerm.toLowerCase();
     const nameMatch = (u.full_name || "").toLowerCase().includes(q);
     const emailMatch = (u.email || "").toLowerCase().includes(q);
     const roleMatch = (u.role || "").toLowerCase().includes(q);
-    const assign = getUserAssignment(u.id || u.email || "", u.role);
+    const assign = getUserAssignment(u.email || u.id || "", u.role);
     const locMatch = locations.some(
       (l) => assign.locations.includes(l.id) && l.name.toLowerCase().includes(q)
     );
@@ -308,7 +205,7 @@ function UsersPage() {
                   </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="new-email" className="text-xs font-bold">Company Email *</Label>
-                    <Input id="new-email" type="email" placeholder="e.g. ramesh@pgelectroplast.com" value={addForm.email} onChange={(e) => setAddForm((f) => ({ ...f, email: e.target.value }))} />
+                    <Input id="new-email" type="email" placeholder="e.g. ramesh@pgel.in" value={addForm.email} onChange={(e) => setAddForm((f) => ({ ...f, email: e.target.value }))} />
                   </div>
                 </div>
 
@@ -478,7 +375,7 @@ function UsersPage() {
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {filteredUsers.map((u) => {
-                const userAssign = getUserAssignment(u.id || u.email || "", u.role);
+                const userAssign = getUserAssignment(u.email || u.id || "", u.role);
                 const assignedLocObjects = locations.filter((l) => userAssign.locations.includes(l.id));
 
                 return (
@@ -524,7 +421,7 @@ function UsersPage() {
                           onClick={() => {
                             setEditing(u);
                             setEditForm({ full_name: u.full_name ?? "", role: (u.role ?? "operator") as AppRole, active: u.active });
-                            setEditAssign(getUserAssignment(u.id || u.email || "", u.role));
+                            setEditAssign(getUserAssignment(u.email || u.id || "", u.role));
                           }}
                           title="Edit User & Assigned Plants"
                         >

@@ -20,9 +20,6 @@ export const precheckLoginEmail = createServerFn({ method: "POST" })
         admin: DEFAULT_IT_ADMIN,
         it_admin: DEFAULT_IT_ADMIN,
         super_admin: DEFAULT_IT_ADMIN,
-        operator: DEFAULT_IT_ADMIN,
-        "pg-001": DEFAULT_IT_ADMIN,
-        "pg-002": DEFAULT_IT_ADMIN,
       };
       email = roleMap[email] || `${email}@${ALLOWED_DOMAIN}`;
     }
@@ -34,25 +31,25 @@ export const precheckLoginEmail = createServerFn({ method: "POST" })
 
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-      const { data: rows, error } = await supabaseAdmin
-        .from("profiles")
-        .select("*")
-        .eq("email", email)
-        .limit(1);
-
-      if (error || !rows || rows.length === 0) {
-        // Fallback for valid domain addresses when profile table is empty or loading
-        if (email.endsWith("@" + ALLOWED_DOMAIN)) {
-          return { allowed: true, resolvedEmail: email };
-        }
+      const { data: usersData, error } = await supabaseAdmin.auth.admin.listUsers({ perPage: 1000 });
+      if (error) {
         return { allowed: false, resolvedEmail: email };
       }
 
-      const p: any = rows[0];
-      const isActive = p.status ? p.status === "active" : p.active !== false;
+      const matched = (usersData?.users ?? []).find(
+        (u) => u.email?.toLowerCase().trim() === email,
+      );
+      if (!matched) {
+        return { allowed: false, resolvedEmail: email };
+      }
+
+      const bannedUntil = (matched as any).banned_until
+        ? new Date((matched as any).banned_until).getTime()
+        : 0;
+      const isActive = !(bannedUntil > Date.now());
       return { allowed: isActive, resolvedEmail: email };
     } catch (err) {
-      console.warn("[Precheck] Graceful fallback for email precheck:", err);
-      return { allowed: email.endsWith("@" + ALLOWED_DOMAIN), resolvedEmail: email };
+      console.warn("[Precheck] Failed to verify user:", err);
+      return { allowed: false, resolvedEmail: email };
     }
   });

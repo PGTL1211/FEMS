@@ -28,16 +28,15 @@ export function parseLocationFromRemarks(remarks: string | null | undefined, loc
   plantId: string;
   plantName: string;
 } {
-  const defaultLoc = locationsList[0] || { id: "loc-bhiwadi", name: "Bhiwadi", plants: [] };
-  const defaultPlant = defaultLoc.plants?.[0] || { id: "plant-bhi-ngm", name: "NGM Plant" };
+  const unassigned = {
+    locationId: "",
+    locationName: "Unassigned",
+    plantId: "",
+    plantName: "—",
+  };
 
   if (!remarks) {
-    return {
-      locationId: defaultLoc.id,
-      locationName: defaultLoc.name,
-      plantId: defaultPlant.id,
-      plantName: defaultPlant.name,
-    };
+    return unassigned;
   }
 
   // 1. Structured tag format: [LOC:loc-id|PLANT:plant-id|LocName - PlantName]
@@ -50,9 +49,9 @@ export function parseLocationFromRemarks(remarks: string | null | undefined, loc
     const parts = tagMatch[3].split("-");
     return {
       locationId: locId,
-      locationName: locObj?.name || parts[0]?.trim() || defaultLoc.name,
+      locationName: locObj?.name || parts[0]?.trim() || "Unassigned",
       plantId: plantId,
-      plantName: plantObj?.name || parts[1]?.trim() || defaultPlant.name,
+      plantName: plantObj?.name || parts[1]?.trim() || "—",
     };
   }
 
@@ -64,17 +63,18 @@ export function parseLocationFromRemarks(remarks: string | null | undefined, loc
 
     const matchedLoc = locationsList.find(
       (l) => l.name.toLowerCase().includes(rawLoc) || rawLoc.includes(l.name.toLowerCase()) || (l.code && rawLoc.includes(l.code.toLowerCase()))
-    ) || defaultLoc;
+    );
+    if (!matchedLoc) return unassigned;
 
     const matchedPlant = matchedLoc.plants?.find(
       (p) => p.name.toLowerCase().includes(rawPlant) || rawPlant.includes(p.name.toLowerCase()) || (p.code && rawPlant.includes(p.code.toLowerCase()))
-    ) || matchedLoc.plants?.[0] || defaultPlant;
+    ) || matchedLoc.plants?.[0];
 
     return {
       locationId: matchedLoc.id,
       locationName: matchedLoc.name,
-      plantId: matchedPlant.id,
-      plantName: matchedPlant.name,
+      plantId: matchedPlant?.id || "",
+      plantName: matchedPlant?.name || "—",
     };
   }
 
@@ -90,18 +90,13 @@ export function parseLocationFromRemarks(remarks: string | null | undefined, loc
       return {
         locationId: loc.id,
         locationName: loc.name,
-        plantId: loc.plants?.[0]?.id || defaultPlant.id,
-        plantName: loc.plants?.[0]?.name || defaultPlant.name,
+        plantId: loc.plants?.[0]?.id || "",
+        plantName: loc.plants?.[0]?.name || "—",
       };
     }
   }
 
-  return {
-    locationId: defaultLoc.id,
-    locationName: defaultLoc.name,
-    plantId: defaultPlant.id,
-    plantName: defaultPlant.name,
-  };
+  return unassigned;
 }
 
 export const Route = createFileRoute("/_authenticated/purchase")({
@@ -359,13 +354,10 @@ function parseInvoiceTextContent(text: string, materialsList: any[] = []): Extra
   const rawLines = text.split("\n").map(l => l.trim()).filter(Boolean);
 
   // 1. Supplier Name Extraction
-  let supplierName = "PRIME LOGITECH INDUSTRY";
+  let supplierName = "";
   for (let i = 0; i < Math.min(15, rawLines.length); i++) {
     const line = rawLines[i];
-    if (/PRIME\s*LOGITECH/i.test(line)) {
-      supplierName = "PRIME LOGITECH INDUSTRY";
-      break;
-    } else if (/(?:LIMITED|LTD|INDUSTRY|INDUSTRIES|SUPPLIES|CORP|ENTERPRISES|WORKS|TRADERS|PVT|SERVICES)/i.test(line) && !/BUYER|CONSIGNEE|SHIP/i.test(line)) {
+    if (/(?:LIMITED|LTD|INDUSTRY|INDUSTRIES|SUPPLIES|CORP|ENTERPRISES|WORKS|TRADERS|PVT|SERVICES)/i.test(line) && !/BUYER|CONSIGNEE|SHIP/i.test(line)) {
       const cleaned = line.replace(/TAX INVOICE|INVOICE|ORIGINAL|DUPLICATE/gi, "").trim();
       if (cleaned.length > 3) {
         supplierName = cleaned;
@@ -531,8 +523,6 @@ function parseInvoiceTextContent(text: string, materialsList: any[] = []): Extra
     }
   }
 
-  if (!invoiceNo) invoiceNo = `PLI/2025-26/${Math.floor(100 + Math.random() * 900)}`;
-  if (!poNumber) poNumber = `PO-${Math.floor(100000 + Math.random() * 900000)}`;
   if (!totalAmount && items.length > 0) {
     totalAmount = items.reduce((s, i) => s + (i.amount || 0), 0) * 1.18;
   }
@@ -543,7 +533,7 @@ function parseInvoiceTextContent(text: string, materialsList: any[] = []): Extra
     poNumber,
     invoiceDate,
     totalAmount,
-    modelUsed: "High-Precision Neural Document Engine",
+    modelUsed: "Built-in Document Parser",
     items,
   };
 }
@@ -567,7 +557,10 @@ function PurchasePage() {
     activePlant,
     getUserLocations,
     getUserPlants,
+    hasGlobalLocationAccess,
   } = useLocationPlant();
+
+  const hasGlobal = hasGlobalLocationAccess(user?.email, role);
 
   // Location & Plant state for New PO
   const [poLocationId, setPoLocationId] = useState<string>("");
@@ -641,25 +634,15 @@ function PurchasePage() {
     queryFn: async () => (await supabase.from("purchase_invoices").select("*").order("invoice_date", { ascending: false })).data ?? [],
   });
 
-  // Clear legacy local storage purchases on mount to eliminate any lingering demo data
+  // Clear legacy local storage purchases/overrides on mount to eliminate any lingering demo data
   useEffect(() => {
     if (typeof window !== "undefined") {
       try {
         localStorage.removeItem("fems_custom_purchases_v2");
+        localStorage.removeItem("fems_po_overrides_v2");
       } catch {}
     }
   }, []);
-
-  const [poOverrides, setPoOverrides] = useState<Record<string, any>>(() => {
-    if (typeof window === "undefined") return {};
-    try {
-      const saved = localStorage.getItem("fems_po_overrides_v2");
-      if (saved) return JSON.parse(saved);
-    } catch (e) {
-      console.warn("Failed to load PO overrides", e);
-    }
-    return {};
-  });
 
   // Group Multi-material PO items by PO Number from real database records
   const groupedPOs = useMemo(() => {
@@ -695,14 +678,13 @@ function PurchasePage() {
       }
 
       const group = map.get(cleanPo);
-      const isOverridden = !!poOverrides[cleanPo]?.fulfilled;
       const ordered = Number(p.po_quantity || 0);
 
       // Sum actual receipts from database purchase_invoices
       const itemInvoices = Array.isArray(p.purchase_invoices) ? p.purchase_invoices : [];
       const dbReceived = itemInvoices.reduce((s: number, inv: any) => s + Number(inv.received_quantity || 0), 0);
-      const received = isOverridden ? ordered : Math.min(ordered, Math.max(0, dbReceived));
-      const pending = isOverridden ? 0 : Math.max(0, ordered - received);
+      const received = Math.min(ordered, Math.max(0, dbReceived));
+      const pending = Math.max(0, ordered - received);
 
       const mat = p.materials || materialsList.find((m: any) => m.id === p.material_id);
       const matName = mat?.name || "Raw Material";
@@ -737,7 +719,7 @@ function PurchasePage() {
     });
 
     return Array.from(map.values());
-  }, [poQuery.data, materialsList, locations, poOverrides]);
+  }, [poQuery.data, materialsList, locations]);
 
   const [openPO, setOpenPO] = useState(false);
   const [selectedPOView, setSelectedPOView] = useState<any | null>(null);
@@ -810,13 +792,17 @@ function PurchasePage() {
     return new Set(userLocations.map((l) => l.id));
   }, [userLocations]);
 
+  const allowedPlantIds = useMemo(() => {
+    return new Set(userLocations.flatMap((l) => getUserPlants(l.id, user?.email, role).map((p) => p.id)));
+  }, [userLocations, getUserPlants, user?.email, role]);
+
   // Location-wise, Plant-wise & Role-wise Filtering
   const filteredGroupedPOs = useMemo(() => {
     return groupedPOs.filter((g: any) => {
-      // 1. Role-wise enforcement:
-      // If user is operator, restrict strictly to their assigned locations
-      if (role === "operator" && allowedLocationIds.size > 0 && g.location_id && !allowedLocationIds.has(g.location_id)) {
-        return false;
+      // 1. Role-wise enforcement: restricted users only see their assigned locations & plants
+      if (!hasGlobal) {
+        if (!g.location_id || !allowedLocationIds.has(g.location_id)) return false;
+        if (g.plant_id && allowedPlantIds.size > 0 && !allowedPlantIds.has(g.plant_id)) return false;
       }
 
       // 2. Active Location Filter from top header
@@ -854,7 +840,7 @@ function PurchasePage() {
 
       return true;
     });
-  }, [groupedPOs, role, allowedLocationIds, selectedLocationId, selectedPlantId, statusFilter, searchTerm]);
+  }, [groupedPOs, hasGlobal, allowedLocationIds, allowedPlantIds, selectedLocationId, selectedPlantId, statusFilter, searchTerm]);
 
   // Multi-material items list state for New PO modal
   const [multiPoRows, setMultiPoRows] = useState<MultiMaterialRow[]>([
@@ -1013,16 +999,6 @@ function PurchasePage() {
         .in("id", poIds);
 
       if (delErr) throw delErr;
-
-      // Clean local override if any
-      if (poOverrides[cleanPo]) {
-        const next = { ...poOverrides };
-        delete next[cleanPo];
-        setPoOverrides(next);
-        if (typeof window !== "undefined") {
-          localStorage.setItem("fems_po_overrides_v2", JSON.stringify(next));
-        }
-      }
     },
     onSuccess: (_, poNum) => {
       toast.success(`Purchase Order ${poNum} deleted successfully.`);
@@ -1118,13 +1094,6 @@ function PurchasePage() {
         throw new Error(`Error fulfilling some items: ${errors[0].error?.message}`);
       }
 
-      // Save fulfillment override in localStorage
-      const newOverrides = { ...poOverrides, [group.po_number]: { fulfilled: true, date: nowStr } };
-      setPoOverrides(newOverrides);
-      if (typeof window !== "undefined") {
-        localStorage.setItem("fems_po_overrides_v2", JSON.stringify(newOverrides));
-      }
-
       toast.success(`PO #${group.po_number} marked as fully received! Stock updated in inventory.`);
       qc.invalidateQueries({ queryKey: ["purchase_orders_full"] });
       qc.invalidateQueries({ queryKey: ["po-summary"] });
@@ -1155,15 +1124,6 @@ function PurchasePage() {
       });
 
       if (error) throw error;
-
-      const otherPending = group.items.filter((i: any) => i.id !== item.id && i.pending_quantity > 0);
-      if (otherPending.length === 0) {
-        const newOverrides = { ...poOverrides, [group.po_number]: { fulfilled: true, date: nowStr } };
-        setPoOverrides(newOverrides);
-        if (typeof window !== "undefined") {
-          localStorage.setItem("fems_po_overrides_v2", JSON.stringify(newOverrides));
-        }
-      }
 
       toast.success(`Received ${item.pending_quantity} ${item.uom} of ${item.material_name}`);
       qc.invalidateQueries({ queryKey: ["purchase_orders_full"] });
@@ -1244,9 +1204,9 @@ function PurchasePage() {
 
       if (res && res.items && res.items.length > 0) {
         setExtractedData({
-          supplierName: res.supplierName || "PRIME LOGITECH INDUSTRY",
-          invoiceNo: res.invoiceNo,
-          poNumber: res.poNumber,
+          supplierName: res.supplierName || "",
+          invoiceNo: res.invoiceNo || "",
+          poNumber: res.poNumber || "",
           invoiceDate: res.invoiceDate,
           totalAmount: res.totalAmount,
           modelUsed: res.modelUsed,
@@ -1259,7 +1219,7 @@ function PurchasePage() {
             matchedMaterialId: it.matchedMaterialId || findMatchingMaterialId(it.rawName, materialsList),
           })),
         });
-        toast.success(`Extracted Invoice #${res.invoiceNo}! (${res.items.length} items from ${res.modelUsed})`);
+        toast.success(`Extracted Invoice #${res.invoiceNo || "Document"}! (${res.items.length} items from ${res.modelUsed})`);
       } else {
         throw new Error("No line items detected via primary models.");
       }
@@ -1707,10 +1667,10 @@ function PurchasePage() {
                       <td className="px-4 py-3">
                         <div className="flex flex-col gap-0.5">
                           <Badge variant="outline" className="w-fit text-[10px] font-bold bg-slate-50 text-indigo-700 border-indigo-200">
-                            📍 {group.location_name || (activeLocation ? activeLocation.name : "Factory Location")}
+                            📍 {group.location_name || (activeLocation ? activeLocation.name : "Unassigned")}
                           </Badge>
                           <span className="text-[10px] text-slate-500 font-semibold pl-1">
-                            🏭 {group.plant_name || (activePlant ? activePlant.name : "Receiving Unit")}
+                            🏭 {group.plant_name || (activePlant ? activePlant.name : "—")}
                           </span>
                         </div>
                       </td>
@@ -1933,7 +1893,7 @@ function PurchasePage() {
               })}
               {filteredGroupedPOs.length === 0 && (
                 <tr>
-                  <td colSpan={10} className="text-center py-10 text-muted-foreground font-medium">No matching purchase orders found</td>
+                  <td colSpan={11} className="text-center py-10 text-muted-foreground font-medium">No matching purchase orders found</td>
                 </tr>
               )}
             </tbody>
@@ -2498,10 +2458,10 @@ function PurchasePage() {
                   <div>
                     <div className="flex items-center gap-2 mb-1">
                       <Badge variant="outline" className="bg-white text-indigo-700 border-indigo-200 text-[10px] font-bold">
-                        📍 {selectedPOView.location_name || (activeLocation ? activeLocation.name : "Bhiwadi")}
+                        📍 {selectedPOView.location_name || (activeLocation ? activeLocation.name : "Unassigned")}
                       </Badge>
                       <Badge variant="secondary" className="text-[10px] font-bold bg-indigo-100 text-indigo-800">
-                        🏭 {selectedPOView.plant_name || (activePlant ? activePlant.name : "NGM Plant")}
+                        🏭 {selectedPOView.plant_name || (activePlant ? activePlant.name : "—")}
                       </Badge>
                       {isCompleted ? <Badge className="bg-emerald-600 text-white text-[10px] font-bold">Completed</Badge>
                         : groupInvoices.length > 0 ? <Badge className="bg-blue-600 text-white text-[10px] font-bold">Partially Received</Badge>

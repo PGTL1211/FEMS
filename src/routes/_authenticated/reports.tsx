@@ -8,10 +8,20 @@ import { Button } from "@/components/ui/button";
 import { Download } from "lucide-react";
 import { format } from "date-fns";
 import { safeFormatDate } from "@/lib/utils";
+import { useMemo } from "react";
+import { RequireRole } from "@/components/require-role";
+import { useSession } from "@/hooks/useSession";
+import { useRole } from "@/hooks/useRole";
+import { useLocationPlant } from "@/lib/location-context";
+import { parseLocationFromRemarks } from "@/routes/_authenticated/purchase";
 
 export const Route = createFileRoute("/_authenticated/reports")({
   head: () => ({ meta: [{ title: "Reports — FEMS" }] }),
-  component: ReportsPage,
+  component: () => (
+    <RequireRole allowedRoles={["it_admin", "hod"]}>
+      <ReportsPage />
+    </RequireRole>
+  ),
 });
 
 function downloadCSV(name: string, headers: string[], rows: (string | number)[][]) {
@@ -24,20 +34,111 @@ function downloadCSV(name: string, headers: string[], rows: (string | number)[][
 }
 
 function ReportsPage() {
-  const fabrications = useQuery({
+  const { user } = useSession();
+  const { data: role } = useRole(user?.id, user?.email);
+  const { locations, selectedLocationId, selectedPlantId, getUserLocations, getUserPlants, hasGlobalLocationAccess } = useLocationPlant();
+  const hasGlobal = hasGlobalLocationAccess(user?.email, role);
+  const userLocations = useMemo(() => getUserLocations(user?.email, role), [getUserLocations, user?.email, role, locations]);
+  const allowedLocationIds = useMemo(() => new Set(userLocations.map((l) => l.id)), [userLocations]);
+  const allowedPlantIds = useMemo(
+    () => new Set(userLocations.flatMap((l) => getUserPlants(l.id, user?.email, role).map((p) => p.id))),
+    [userLocations, getUserPlants, user?.email, role],
+  );
+
+  const rawFabrications = useQuery({
     queryKey: ["fabrications-report"],
     queryFn: async () => (await supabase.from("fabrications")
-      .select("fab_date, product_quantity, supervisor_name, products(name), departments(name)")
+      .select("fab_date, product_quantity, supervisor_name, remarks, products(name), departments(name), fabrication_materials(material_id, total_quantity)")
       .order("fab_date", { ascending: false })).data ?? [],
   });
-  const purchases = useQuery({
-    queryKey: ["po-summary"],
-    queryFn: async () => (await supabase.from("po_summary_view").select("*").order("po_date", { ascending: false })).data ?? [],
+  const rawPurchases = useQuery({
+    queryKey: ["po-summary-reports"],
+    queryFn: async () => (await supabase.from("purchase_orders")
+      .select("id, po_date, po_number, supplier_name, material_id, po_quantity, remarks, materials(name, uom), purchase_invoices(received_quantity)")
+      .order("po_date", { ascending: false })).data ?? [],
   });
-  const inv = useQuery({
+  const rawInv = useQuery({
     queryKey: ["inventory"],
     queryFn: async () => (await supabase.from("inventory_view").select("*").order("name")).data ?? [],
   });
+
+  const fabricationsData = useMemo(() => {
+    return (rawFabrications.data ?? []).filter((f: any) => {
+      const loc = parseLocationFromRemarks(f.remarks, locations);
+      if (!hasGlobal) {
+        if (!loc.locationId || !allowedLocationIds.has(loc.locationId)) return false;
+        if (loc.plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(loc.plantId)) return false;
+      }
+      if (selectedLocationId !== "ALL" && loc.locationId !== selectedLocationId) return false;
+      if (selectedPlantId !== "ALL" && loc.plantId !== selectedPlantId) return false;
+      return true;
+    });
+  }, [rawFabrications.data, locations, hasGlobal, allowedLocationIds, allowedPlantIds, selectedLocationId, selectedPlantId]);
+
+  const purchasesData = useMemo(() => {
+    return (rawPurchases.data ?? [])
+      .filter((p: any) => {
+        const loc = parseLocationFromRemarks(p.remarks, locations);
+        if (!hasGlobal) {
+          if (!loc.locationId || !allowedLocationIds.has(loc.locationId)) return false;
+          if (loc.plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(loc.plantId)) return false;
+        }
+        if (selectedLocationId !== "ALL" && loc.locationId !== selectedLocationId) return false;
+        if (selectedPlantId !== "ALL" && loc.plantId !== selectedPlantId) return false;
+        return true;
+      })
+      .map((p: any) => {
+        const invs = Array.isArray(p.purchase_invoices) ? p.purchase_invoices : [];
+        const rec = invs.reduce((s: number, i: any) => s + Number(i.received_quantity || 0), 0);
+        const ord = Number(p.po_quantity || 0);
+        return {
+          id: p.id,
+          po_date: p.po_date,
+          po_number: p.po_number,
+          supplier_name: p.supplier_name,
+          material_id: p.material_id,
+          material_name: p.materials?.name ?? "",
+          po_quantity: ord,
+          received_quantity: rec,
+          pending_quantity: Math.max(0, ord - rec),
+        };
+      });
+  }, [rawPurchases.data, locations, hasGlobal, allowedLocationIds, allowedPlantIds, selectedLocationId, selectedPlantId]);
+
+  const invData = useMemo(() => {
+    const base = rawInv.data ?? [];
+    const needsLocScope = !hasGlobal || selectedLocationId !== "ALL" || selectedPlantId !== "ALL";
+    if (!needsLocScope) return base;
+
+    const pMap: Record<string, number> = {};
+    const cMap: Record<string, number> = {};
+    purchasesData.forEach((p: any) => {
+      if (p.material_id) pMap[p.material_id] = (pMap[p.material_id] || 0) + Number(p.received_quantity || 0);
+    });
+    fabricationsData.forEach((f: any) => {
+      (Array.isArray(f.fabrication_materials) ? f.fabrication_materials : []).forEach((fm: any) => {
+        if (fm.material_id) cMap[fm.material_id] = (cMap[fm.material_id] || 0) + Number(fm.total_quantity || 0);
+      });
+    });
+
+    return base.map((r: any) => {
+      const tp = r.material_id ? (pMap[r.material_id] ?? 0) : 0;
+      const tc = r.material_id ? (cMap[r.material_id] ?? 0) : 0;
+      const cs = Math.max(0, tp - tc);
+      const ms = Number(r.minimum_stock ?? 0);
+      return {
+        ...r,
+        total_purchased: tp,
+        total_consumed: tc,
+        current_stock: cs,
+        status: cs < ms * 0.5 ? "critical" : cs < ms ? "low" : "healthy",
+      };
+    });
+  }, [rawInv.data, purchasesData, fabricationsData, hasGlobal, selectedLocationId, selectedPlantId]);
+
+  const fabrications = { data: fabricationsData };
+  const purchases = { data: purchasesData };
+  const inv = { data: invData };
 
   return (
     <div className="space-y-6">

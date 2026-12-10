@@ -85,7 +85,7 @@ function AuthPage() {
 
   const verifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (otp.length < 6 || otp.length > 8) return toast.error("Enter the verification code from your email (6–8 digits)");
+    if (otp.length !== 6) return toast.error("Enter the 6-digit verification code from your email");
     setLoading(true);
     try {
       const res: any = await verifyOtpFn({ data: { email, token: otp } });
@@ -182,7 +182,7 @@ function AuthPage() {
                   <Label htmlFor="email">Email / User ID / Employee Code</Label>
                   <Input
                     id="email" type="text" required autoFocus autoComplete="username"
-                    placeholder="software.2040, admin, PG-001, or you@pgel.in"
+                    placeholder="software.2040, admin, or you@pgel.in"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                   />
@@ -208,17 +208,17 @@ function AuthPage() {
                 <div className="space-y-2">
                   <Label htmlFor="otp">One-time code</Label>
                   <Input
-                    id="otp" inputMode="numeric" pattern="[0-9]*" maxLength={8} required autoFocus
-                    placeholder="••••••••"
+                    id="otp" inputMode="numeric" pattern="[0-9]*" maxLength={6} required autoFocus
+                    placeholder="••••••"
                     className="text-center text-2xl tracking-[0.4em] font-mono"
                     value={otp}
-                    onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 8))}
+                    onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
                   />
                   <div className="text-xs text-muted-foreground">
                     {attemptsLeft} of 3 attempts remaining
                   </div>
                 </div>
-                <Button type="submit" className="w-full" disabled={loading || otp.length < 6 || otp.length > 8}>
+                <Button type="submit" className="w-full" disabled={loading || otp.length !== 6}>
                   {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : "Verify & Sign in"}
                 </Button>
                 <div className="flex items-center justify-between text-xs">

@@ -1,14 +1,23 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 
 export const uploadFabricationWeighingImage = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
   .inputValidator((d: unknown) =>
     z.object({
       base64Data: z.string().min(10),
       fileName: z.string().optional(),
     }).parse(d)
   )
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
+    const [{ data: isAdmin }, { data: isOperator }] = await Promise.all([
+      context.supabase.rpc("has_role", { _user_id: context.userId, _role: "it_admin" }),
+      context.supabase.rpc("has_role", { _user_id: context.userId, _role: "operator" }),
+    ]);
+    if (!isAdmin && !isOperator) {
+      throw new Error("Forbidden: IT Admin or Operator access required to upload weighing proof.");
+    }
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 

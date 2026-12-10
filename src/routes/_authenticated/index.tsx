@@ -182,7 +182,10 @@ function Dashboard() {
 
   const { user } = useSession();
   const { data: role } = useRole(user?.id, user?.email);
-  const { locations, selectedLocationId, selectedPlantId, getUserLocations } = useLocationPlant();
+  const canWrite = role === "it_admin" || role === "operator";
+  const { locations, selectedLocationId, selectedPlantId, getUserLocations, getUserPlants, hasGlobalLocationAccess } = useLocationPlant();
+
+  const hasGlobal = hasGlobalLocationAccess(user?.email, role);
 
   const userLocations = useMemo(() => {
     return getUserLocations(user?.email, role);
@@ -191,6 +194,10 @@ function Dashboard() {
   const allowedLocationIds = useMemo(() => {
     return new Set(userLocations.map((l) => l.id));
   }, [userLocations]);
+
+  const allowedPlantIds = useMemo(() => {
+    return new Set(userLocations.flatMap((l) => getUserPlants(l.id, user?.email, role).map((p) => p.id)));
+  }, [userLocations, getUserPlants, user?.email, role]);
 
   const inventory = useQuery({
     queryKey: ["inventory"],
@@ -205,43 +212,107 @@ function Dashboard() {
     queryKey: ["fabrications-recent"],
     queryFn: async () => {
       const { data, error } = await supabase.from("fabrications")
-        .select("id, fab_date, product_quantity, supervisor_name, remarks, products(name), departments(name), fabrication_materials(id, required_qty_per_product, total_quantity, materials(name, uom))")
-        .order("fab_date", { ascending: false }).limit(50);
+        .select("id, fab_date, product_quantity, supervisor_name, remarks, products(name), departments(name), fabrication_materials(id, material_id, required_qty_per_product, total_quantity, materials(name, uom))")
+        .order("fab_date", { ascending: false });
       if (error) throw error;
       return data ?? [];
     },
   });
 
-  // Clear legacy local storage fabrications and purchases on mount
+  // Clear legacy local storage overrides/demo caches on mount
   useEffect(() => {
     if (typeof window !== "undefined") {
       try {
         localStorage.removeItem("fems_custom_fabrications_v2");
         localStorage.removeItem("fems_custom_purchases_v2");
+        localStorage.removeItem("fems_po_overrides_v2");
       } catch {}
     }
   }, []);
 
-  const [poOverrides, setPoOverrides] = useState<Record<string, any>>(() => {
-    if (typeof window === "undefined") return {};
-    try {
-      const saved = localStorage.getItem("fems_po_overrides_v2");
-      return saved ? JSON.parse(saved) : {};
-    } catch {
-      return {};
-    }
-  });
-
   const purchases = useQuery({
     queryKey: ["po-summary"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("po_summary_view").select("*").order("po_date", { ascending: false });
+      const { data, error } = await supabase
+        .from("purchase_orders")
+        .select("id, po_date, po_number, supplier_name, material_id, po_quantity, remarks, created_at, materials(name, code, uom), purchase_invoices(received_quantity)")
+        .order("po_date", { ascending: false });
       if (error) throw error;
-      return data ?? [];
+      return (data ?? []).map((p: any) => {
+        const invs = Array.isArray(p.purchase_invoices) ? p.purchase_invoices : [];
+        const received = invs.reduce((s: number, invItem: any) => s + Number(invItem.received_quantity || 0), 0);
+        const ordered = Number(p.po_quantity || 0);
+        return {
+          ...p,
+          material_name: p.materials?.name ?? "Material Item",
+          code: p.materials?.code ?? "",
+          uom: p.materials?.uom ?? "PCS",
+          received_quantity: received,
+          pending_quantity: Math.max(0, ordered - received),
+        };
+      });
     },
   });
 
-  const inv = inventory.data ?? [];
+  const inv = useMemo(() => {
+    const rawInv = inventory.data ?? [];
+    const needsLocScope = !hasGlobal || selectedLocationId !== "ALL" || selectedPlantId !== "ALL";
+    if (!needsLocScope) return rawInv;
+
+    const purchasedMap: Record<string, number> = {};
+    const consumedMap: Record<string, number> = {};
+
+    (purchases.data ?? []).forEach((p: any) => {
+      const locInfo = parseLocationFromRemarks(p.remarks, locations);
+      const locId = locInfo.locationId;
+      const plantId = locInfo.plantId;
+      if (!hasGlobal) {
+        if (!locId || !allowedLocationIds.has(locId)) return;
+        if (plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(plantId)) return;
+      }
+      if (selectedLocationId !== "ALL" && locId !== selectedLocationId) return;
+      if (selectedPlantId !== "ALL" && plantId !== selectedPlantId) return;
+
+      if (p.material_id) {
+        purchasedMap[p.material_id] = (purchasedMap[p.material_id] || 0) + Number(p.received_quantity || 0);
+      }
+    });
+
+    (fabrications.data ?? []).forEach((f: any) => {
+      const locInfo = parseLocationFromRemarks(f.remarks, locations);
+      const locId = locInfo.locationId;
+      const plantId = locInfo.plantId;
+      if (!hasGlobal) {
+        if (!locId || !allowedLocationIds.has(locId)) return;
+        if (plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(plantId)) return;
+      }
+      if (selectedLocationId !== "ALL" && locId !== selectedLocationId) return;
+      if (selectedPlantId !== "ALL" && plantId !== selectedPlantId) return;
+
+      const fms = Array.isArray(f.fabrication_materials) ? f.fabrication_materials : [];
+      fms.forEach((fm: any) => {
+        if (fm.material_id) {
+          consumedMap[fm.material_id] = (consumedMap[fm.material_id] || 0) + Number(fm.total_quantity || 0);
+        }
+      });
+    });
+
+    return rawInv.map((r: any) => {
+      const matId = r.material_id;
+      const totalPurchased = matId ? (purchasedMap[matId] ?? 0) : 0;
+      const totalConsumed = matId ? (consumedMap[matId] ?? 0) : 0;
+      const currentStock = Math.max(0, totalPurchased - totalConsumed);
+      const minStock = Number(r.minimum_stock ?? 0);
+      const status = currentStock < minStock * 0.5 ? "critical" : currentStock < minStock ? "low" : "healthy";
+      return {
+        ...r,
+        total_purchased: totalPurchased,
+        total_consumed: totalConsumed,
+        current_stock: currentStock,
+        status,
+      };
+    });
+  }, [inventory.data, purchases.data, fabrications.data, locations, hasGlobal, allowedLocationIds, allowedPlantIds, selectedLocationId, selectedPlantId]);
 
   const fabList = useMemo(() => {
     const dbList = fabrications.data ?? [];
@@ -263,11 +334,14 @@ function Dashboard() {
       const locId = item.location_id || locInfo.locationId;
       const plantId = item.plant_id || locInfo.plantId;
 
-      // Role check: operator only allowed their locations
-      if (role === "operator" && locId && !allowedLocationIds.has(locId)) return;
+      // Role check: restricted users only see their assigned locations & plants
+      if (!hasGlobal) {
+        if (!locId || !allowedLocationIds.has(locId)) return;
+        if (plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(plantId)) return;
+      }
       // Active location and plant filter
-      if (selectedLocationId !== "ALL" && locId && locId !== selectedLocationId) return;
-      if (selectedPlantId !== "ALL" && plantId && plantId !== selectedPlantId) return;
+      if (selectedLocationId !== "ALL" && locId !== selectedLocationId) return;
+      if (selectedPlantId !== "ALL" && plantId !== selectedPlantId) return;
 
       if (id) seenIds.add(id);
       seenSigs.add(sig);
@@ -281,7 +355,7 @@ function Dashboard() {
     });
 
     return merged;
-  }, [fabrications.data, locations, selectedLocationId, selectedPlantId, role, allowedLocationIds]);
+  }, [fabrications.data, locations, selectedLocationId, selectedPlantId, hasGlobal, allowedLocationIds, allowedPlantIds]);
 
   const purList = useMemo(() => {
     const dbData = purchases.data ?? [];
@@ -290,12 +364,15 @@ function Dashboard() {
       const locId = p.location_id || locInfo.locationId;
       const plantId = p.plant_id || locInfo.plantId;
 
-      if (role === "operator" && locId && !allowedLocationIds.has(locId)) return false;
-      if (selectedLocationId !== "ALL" && locId && locId !== selectedLocationId) return false;
-      if (selectedPlantId !== "ALL" && plantId && plantId !== selectedPlantId) return false;
+      if (!hasGlobal) {
+        if (!locId || !allowedLocationIds.has(locId)) return false;
+        if (plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(plantId)) return false;
+      }
+      if (selectedLocationId !== "ALL" && locId !== selectedLocationId) return false;
+      if (selectedPlantId !== "ALL" && plantId !== selectedPlantId) return false;
       return true;
     });
-  }, [purchases.data, locations, selectedLocationId, selectedPlantId, role, allowedLocationIds]);
+  }, [purchases.data, locations, selectedLocationId, selectedPlantId, hasGlobal, allowedLocationIds, allowedPlantIds]);
 
   // Group all purchase orders cleanly by PO Number to accurately evaluate pending POs
   const groupedPurchases = useMemo(() => {
@@ -309,9 +386,9 @@ function Dashboard() {
           id: p.id || p.po_id,
           po_number: cleanPo,
           po_date: p.po_date,
-          supplier_name: p.supplier_name || "PRIME LOGITECH INDUSTRY",
-          location_name: p.location_name || "Factory Location",
-          plant_name: p.plant_name || "Receiving Unit",
+          supplier_name: p.supplier_name || "—",
+          location_name: p.location_name || "Unassigned",
+          plant_name: p.plant_name || "—",
           items: [],
           totalOrderedQty: 0,
           totalReceivedQty: 0,
@@ -320,11 +397,10 @@ function Dashboard() {
       }
 
       const g = map.get(cleanPo);
-      const isOverridden = !!poOverrides[cleanPo]?.fulfilled;
       const ordered = Number(p.po_quantity || 0);
-      const rawRec = isOverridden ? ordered : Number(p.received_quantity || 0);
+      const rawRec = Number(p.received_quantity || 0);
       const received = Math.min(ordered, Math.max(0, rawRec));
-      const pending = isOverridden ? 0 : Math.max(0, ordered - received);
+      const pending = Math.max(0, ordered - received);
 
       g.items.push({
         id: p.id || p.po_id,
@@ -341,7 +417,7 @@ function Dashboard() {
     });
 
     return Array.from(map.values());
-  }, [purList, poOverrides]);
+  }, [purList]);
 
   const pendingPOsList = useMemo(() => {
     return groupedPurchases.filter((g) => g.totalPendingQty > 0);
@@ -392,7 +468,7 @@ function Dashboard() {
       if (f.expected_bom_weight_kg && Number(f.expected_bom_weight_kg) > 0) {
         return acc + Number(f.expected_bom_weight_kg);
       }
-      const prodName = (typeof f.products === "object" && f.products?.name) ? f.products.name : (f.product_name || "Trolley");
+      const prodName = (typeof f.products === "object" && f.products?.name) ? f.products.name : (f.product_name || "");
       const unitW = getProductUnitWeightKg(prodName);
       return acc + (Number(f.product_quantity || 0) * unitW);
     }, 0);
@@ -401,22 +477,22 @@ function Dashboard() {
   // Total purchased raw material weight in Kg
   const totalPurchasedWeightKg = useMemo(() => {
     return inv.reduce((s, r) => s + (Number(r.total_purchased ?? 0) * getMatWeight(r)), 0);
-  }, [inv, materialWeightMap]);
+  }, [inv]);
 
   // Total consumed raw material weight in Kg
   const totalConsumedWeightKg = useMemo(() => {
     return inv.reduce((s, r) => s + (Number(r.total_consumed ?? 0) * getMatWeight(r)), 0);
-  }, [inv, materialWeightMap]);
+  }, [inv]);
 
   // Total current stock raw material weight in Kg
   const totalCurrentStockWeightKg = useMemo(() => {
     return inv.reduce((s, r) => s + (Number(r.current_stock ?? 0) * getMatWeight(r)), 0);
-  }, [inv, materialWeightMap]);
+  }, [inv]);
 
   // Total low stock materials weight in Kg
   const totalLowStockWeightKg = useMemo(() => {
     return lowStock.reduce((s, r) => s + (Number(r.current_stock ?? 0) * getMatWeight(r)), 0);
-  }, [lowStock, materialWeightMap]);
+  }, [lowStock]);
 
   // Total pending purchase orders weight in Kg
   const totalPendingWeightKg = useMemo(() => {
@@ -426,61 +502,39 @@ function Dashboard() {
       }, 0);
       return acc + groupWeight;
     }, 0);
-  }, [pendingPOsList, materialWeightMap]);
+  }, [pendingPOsList]);
 
-  // Single PO quick fulfillment handler
+  // Single PO quick fulfillment handler (only it_admin / operator)
   const handleFulfillSinglePO = async (poGroup: any) => {
+    if (!canWrite) {
+      toast.error("Read-only access: your role cannot record PO receipts.");
+      return;
+    }
     setFulfillingPoNumber(poGroup.po_number);
     try {
       const nowStr = format(new Date(), "yyyy-MM-dd");
       const invNum = `REC-${format(new Date(), "yyyyMMdd")}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-      // 1. If line items have Supabase UUIDs, record invoice receipt
       for (const item of poGroup.items) {
         if (item.pending_quantity > 0) {
           const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(item.id);
           if (isUUID) {
-            try {
-              await supabase.from("purchase_invoices").insert({
-                po_id: item.id,
-                invoice_date: nowStr,
-                invoice_number: invNum,
-                received_quantity: item.pending_quantity,
-                remarks: "Quick Fulfillment from Dashboard KPI Card",
-              });
-            } catch (e) {
-              console.warn("DB quick invoice insert error:", e);
-            }
+            const { error } = await supabase.from("purchase_invoices").insert({
+              po_id: item.id,
+              invoice_date: nowStr,
+              invoice_number: invNum,
+              received_quantity: item.pending_quantity,
+              remarks: "Quick Fulfillment from Dashboard KPI Card",
+              created_by: user?.id ?? null,
+            });
+            if (error) throw error;
           }
         }
       }
 
-      // 2. Update custom local purchases if present
-      const updatedCustom = customPurchases.map((p: any) => {
-        const cleanPo = (p.po_number || p.po_id || p.id || "").replace(/#\d+$/, "");
-        if (cleanPo === poGroup.po_number) {
-          return {
-            ...p,
-            received_quantity: p.po_quantity,
-            pending_quantity: 0,
-          };
-        }
-        return p;
-      });
-      setCustomPurchases(updatedCustom);
-      if (typeof window !== "undefined") {
-        localStorage.setItem("fems_custom_purchases_v2", JSON.stringify(updatedCustom));
-      }
-
-      // 3. Save fulfillment override in localStorage
-      const newOverrides = { ...poOverrides, [poGroup.po_number]: { fulfilled: true, date: nowStr } };
-      setPoOverrides(newOverrides);
-      if (typeof window !== "undefined") {
-        localStorage.setItem("fems_po_overrides_v2", JSON.stringify(newOverrides));
-      }
-
       toast.success(`PO #${poGroup.po_number} marked as fully received! Stock updated in inventory.`);
       queryClient.invalidateQueries({ queryKey: ["po-summary"] });
+      queryClient.invalidateQueries({ queryKey: ["purchase_orders_full"] });
       queryClient.invalidateQueries({ queryKey: ["inventory"] });
     } catch (err: any) {
       toast.error(err?.message || "Failed to fulfill PO");
@@ -489,48 +543,39 @@ function Dashboard() {
     }
   };
 
-  // Bulk fulfillment handler
+  // Bulk fulfillment handler (only it_admin / operator)
   const handleFulfillAllPending = async () => {
+    if (!canWrite) {
+      toast.error("Read-only access: your role cannot record PO receipts.");
+      return;
+    }
     if (pendingPOsList.length === 0) return;
     setFulfillingPoNumber("ALL");
     try {
       const nowStr = format(new Date(), "yyyy-MM-dd");
-      const newOverrides = { ...poOverrides };
 
       for (const poGroup of pendingPOsList) {
-        newOverrides[poGroup.po_number] = { fulfilled: true, date: nowStr };
         for (const item of poGroup.items) {
           if (item.pending_quantity > 0) {
             const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(item.id);
             if (isUUID) {
-              try {
-                await supabase.from("purchase_invoices").insert({
-                  po_id: item.id,
-                  invoice_date: nowStr,
-                  invoice_number: `REC-${format(new Date(), "yyyyMMdd")}-${Math.floor(1000 + Math.random() * 9000)}`,
-                  received_quantity: item.pending_quantity,
-                  remarks: "Bulk Fulfillment from Dashboard",
-                });
-              } catch (e) {}
+              const { error } = await supabase.from("purchase_invoices").insert({
+                po_id: item.id,
+                invoice_date: nowStr,
+                invoice_number: `REC-${format(new Date(), "yyyyMMdd")}-${Math.floor(1000 + Math.random() * 9000)}`,
+                received_quantity: item.pending_quantity,
+                remarks: "Bulk Fulfillment from Dashboard",
+                created_by: user?.id ?? null,
+              });
+              if (error) throw error;
             }
           }
         }
       }
 
-      const updatedCustom = customPurchases.map((p: any) => ({
-        ...p,
-        received_quantity: p.po_quantity,
-        pending_quantity: 0,
-      }));
-      setCustomPurchases(updatedCustom);
-      if (typeof window !== "undefined") {
-        localStorage.setItem("fems_custom_purchases_v2", JSON.stringify(updatedCustom));
-        localStorage.setItem("fems_po_overrides_v2", JSON.stringify(newOverrides));
-      }
-      setPoOverrides(newOverrides);
-
       toast.success(`All ${pendingPOsList.length} pending purchase orders marked as fulfilled!`);
       queryClient.invalidateQueries({ queryKey: ["po-summary"] });
+      queryClient.invalidateQueries({ queryKey: ["purchase_orders_full"] });
       queryClient.invalidateQueries({ queryKey: ["inventory"] });
       setPendingPOsModalOpen(false);
     } catch (err: any) {
@@ -583,13 +628,11 @@ function Dashboard() {
   const purByMonth = months.map(({ key, monthNum, label }) => {
     const monthPurs = purList.filter((p: any) => matchMonth(p.po_date, key, monthNum));
     const totalUnits = monthPurs.reduce((s: number, p: any) => {
-      const rawQty = Number(p.received_quantity ?? p.po_quantity ?? 0);
-      const qty = rawQty > 50000 ? 15000 : rawQty;
+      const qty = Number(p.received_quantity ?? p.po_quantity ?? 0);
       return s + qty;
     }, 0);
     const totalWeightKg = monthPurs.reduce((s: number, p: any) => {
-      const rawQty = Number(p.received_quantity ?? p.po_quantity ?? 0);
-      const qty = rawQty > 50000 ? 15000 : rawQty;
+      const qty = Number(p.received_quantity ?? p.po_quantity ?? 0);
       return s + (qty * getMatWeight(p));
     }, 0);
     return {
@@ -602,7 +645,7 @@ function Dashboard() {
 
   const productWise = Object.entries(
     fabList.reduce<Record<string, { units: number; weightKg: number }>>((acc, f: any) => {
-      const n = (typeof f.products === 'object' && f.products?.name) ? f.products.name : (f.product_name || "Trolley");
+      const n = (typeof f.products === 'object' && f.products?.name) ? f.products.name : (f.product_name || "Unknown");
       const qty = Number(f.product_quantity || 0);
       const unitW = (f.actual_scale_weight_kg && Number(f.actual_scale_weight_kg) > 0)
         ? Number(f.actual_scale_weight_kg) / (qty || 1)
@@ -626,8 +669,8 @@ function Dashboard() {
 
   const deptWise = Object.entries(
     fabList.reduce<Record<string, { units: number; weightKg: number }>>((acc, f: any) => {
-      const d = (typeof f.departments === 'object' && f.departments?.name) ? f.departments.name : (f.department_name || "Fabrication");
-      const prodName = (typeof f.products === 'object' && f.products?.name) ? f.products.name : (f.product_name || "Trolley");
+      const d = (typeof f.departments === 'object' && f.departments?.name) ? f.departments.name : (f.department_name || "Unassigned");
+      const prodName = (typeof f.products === 'object' && f.products?.name) ? f.products.name : (f.product_name || "");
       const qty = Number(f.product_quantity || 0);
       const unitW = (f.actual_scale_weight_kg && Number(f.actual_scale_weight_kg) > 0)
         ? Number(f.actual_scale_weight_kg) / (qty || 1)
@@ -653,9 +696,8 @@ function Dashboard() {
 
   const supplierWise = Object.entries(
     purList.reduce<Record<string, { units: number; weightKg: number }>>((acc, p: any) => {
-      const s = p.supplier_name ?? "PRIME LOGITECH INDUSTRY";
-      const rawQty = Number(p.po_quantity ?? p.received_quantity ?? 0);
-      const qty = rawQty > 50000 ? 15000 : rawQty;
+      const s = p.supplier_name ?? "Unknown Supplier";
+      const qty = Number(p.po_quantity ?? p.received_quantity ?? 0);
       const cur = acc[s] || { units: 0, weightKg: 0 };
       cur.units += qty;
       cur.weightKg += qty * getMatWeight(p);
@@ -888,8 +930,8 @@ function Dashboard() {
           {/* Card 8: ACTIVE PRODUCTS */}
           <div className="bg-white text-slate-900 rounded-xl p-3 border border-slate-200 shadow-sm flex flex-col justify-between items-center text-center overflow-hidden">
             <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600 truncate w-full">PRODUCTS</span>
-            <span className="text-2xl lg:text-3xl font-black my-0.5 text-indigo-600 truncate max-w-full block">{productWise.length > 0 ? productWise.length : 4}</span>
-            <span className="text-[9px] text-slate-500 font-semibold truncate w-full">BOM Avg ~27kg</span>
+            <span className="text-2xl lg:text-3xl font-black my-0.5 text-indigo-600 truncate max-w-full block">{productWise.length}</span>
+            <span className="text-[9px] text-slate-500 font-semibold truncate w-full">Active in Period</span>
           </div>
         </div>
       </div>
@@ -1088,7 +1130,7 @@ function Dashboard() {
           </div>
           <div className="h-64 w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={productWise.length > 0 ? productWise : [{ name: "Standard Product", value: 120 }]} layout="vertical" margin={{ top: 5, right: 35, left: 10, bottom: 5 }}>
+              <BarChart data={productWise} layout="vertical" margin={{ top: 5, right: 35, left: 10, bottom: 5 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
                 <XAxis
                   type="number"
@@ -1273,8 +1315,8 @@ function Dashboard() {
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {fabList.slice(0, 10).map((r: any) => {
-                  const prodName = (typeof r.products === "object" && r.products?.name) ? r.products.name : (r.product_name || "Table");
-                  const deptName = (typeof r.departments === "object" && r.departments?.name) ? r.departments.name : (r.department_name || "Fabrication");
+                  const prodName = (typeof r.products === "object" && r.products?.name) ? r.products.name : (r.product_name || "—");
+                  const deptName = (typeof r.departments === "object" && r.departments?.name) ? r.departments.name : (r.department_name || "—");
                   const rowWeight = (r.actual_scale_weight_kg && Number(r.actual_scale_weight_kg) > 0)
                     ? Number(r.actual_scale_weight_kg)
                     : (r.expected_bom_weight_kg && Number(r.expected_bom_weight_kg) > 0)
@@ -1363,8 +1405,8 @@ function Dashboard() {
           </DialogHeader>
 
           {selectedFabView && (() => {
-            const pName = (typeof selectedFabView.products === "object" && selectedFabView.products?.name) ? selectedFabView.products.name : (selectedFabView.product_name || "Table");
-            const dName = (typeof selectedFabView.departments === "object" && selectedFabView.departments?.name) ? selectedFabView.departments.name : (selectedFabView.department_name || "Fabrication");
+            const pName = (typeof selectedFabView.products === "object" && selectedFabView.products?.name) ? selectedFabView.products.name : (selectedFabView.product_name || "—");
+            const dName = (typeof selectedFabView.departments === "object" && selectedFabView.departments?.name) ? selectedFabView.departments.name : (selectedFabView.department_name || "—");
             return (
               <div className="space-y-4 pt-2 text-xs">
                 <div className="grid grid-cols-2 gap-3 bg-slate-50 p-3 rounded-lg border">
@@ -1410,7 +1452,7 @@ function Dashboard() {
                 <Truck className="h-5 w-5 text-indigo-600" />
                 Pending Purchase Orders ({pendingPOsList.length})
               </DialogTitle>
-              {pendingPOsList.length > 0 && (
+              {canWrite && pendingPOsList.length > 0 && (
                 <Button
                   size="sm"
                   onClick={handleFulfillAllPending}
@@ -1465,17 +1507,19 @@ function Dashboard() {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
-                        <Button
-                          size="sm"
-                          onClick={() => handleFulfillSinglePO(poGroup)}
-                          disabled={isFulfilling}
-                          className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs h-7 gap-1 shadow-xs"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          {isFulfilling ? "Receiving..." : "Quick Receive"}
-                        </Button>
-                      </div>
+                      {canWrite && (
+                        <div className="flex items-center gap-2">
+                          <Button
+                            size="sm"
+                            onClick={() => handleFulfillSinglePO(poGroup)}
+                            disabled={isFulfilling}
+                            className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs h-7 gap-1 shadow-xs"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            {isFulfilling ? "Receiving..." : "Quick Receive"}
+                          </Button>
+                        </div>
+                      )}
                     </div>
 
                     {/* Pending Material Line Items */}

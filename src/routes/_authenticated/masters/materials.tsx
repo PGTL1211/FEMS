@@ -26,12 +26,18 @@ import { toast } from "sonner";
 import { useSession } from "@/hooks/useSession";
 import { useRole } from "@/hooks/useRole";
 import { updateMaterial, deleteMaterial } from "@/lib/materials.functions";
+import { RequireRole } from "@/components/require-role";
 
-export { getMaterialUnitWeight } from "@/lib/material-weights";
+import { getMaterialUnitWeight } from "@/lib/material-weights";
+export { getMaterialUnitWeight };
 
 export const Route = createFileRoute("/_authenticated/masters/materials")({
   head: () => ({ meta: [{ title: "Materials — FEMS" }] }),
-  component: MaterialsPage,
+  component: () => (
+    <RequireRole allowedRoles={["it_admin"]}>
+      <MaterialsPage />
+    </RequireRole>
+  ),
 });
 
 function MaterialsPage() {
@@ -39,8 +45,7 @@ function MaterialsPage() {
   const { user } = useSession();
   const { data: role } = useRole(user?.id, user?.email);
 
-  // Super Admin Check (it_admin role or IT Admin email software.2040@pgel.in, or dev mode fallback)
-  const isSuperAdmin = !user ? true : (role === "it_admin" || user?.email?.toLowerCase().trim() === "software.2040@pgel.in");
+  const isSuperAdmin = role === "it_admin";
 
   const updateMaterialFn = useServerFn(updateMaterial);
   const deleteMaterialFn = useServerFn(deleteMaterial);
@@ -302,7 +307,8 @@ function MaterialsPage() {
               Export Materials (CSV)
             </Button>
 
-            <Dialog open={open} onOpenChange={setOpen}>
+            {isSuperAdmin && (
+              <Dialog open={open} onOpenChange={setOpen}>
               <DialogTrigger asChild>
                 <Button className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold shadow-sm">
                   <Plus className="h-4 w-4 mr-2" />New Material
@@ -345,6 +351,7 @@ function MaterialsPage() {
                 </div>
               </DialogContent>
             </Dialog>
+            )}
           </div>
         }
       />
@@ -407,27 +414,29 @@ function MaterialsPage() {
                       {Number(m.minimum_stock || 0).toLocaleString()}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-8 px-2.5 text-xs font-semibold gap-1 text-indigo-600 border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 dark:border-indigo-800 dark:text-indigo-300 dark:hover:bg-indigo-950/50 shadow-sm"
-                          title="Edit Material in Database"
-                          onClick={() => openEditModal(m)}
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                          <span>Edit</span>
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-8 px-2 text-rose-500 border-rose-200 hover:bg-rose-50 hover:text-rose-700 dark:border-rose-900/50 dark:hover:bg-rose-950/50 shadow-sm"
-                          title="Delete Material from Database"
-                          onClick={() => setMaterialToDelete(m)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
-                      </div>
+                      {isSuperAdmin && (
+                        <div className="flex items-center justify-end gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 px-2.5 text-xs font-semibold gap-1 text-indigo-600 border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 dark:border-indigo-800 dark:text-indigo-300 dark:hover:bg-indigo-950/50 shadow-sm"
+                            title="Edit Material in Database"
+                            onClick={() => openEditModal(m)}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            <span>Edit</span>
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 px-2 text-rose-500 border-rose-200 hover:bg-rose-50 hover:text-rose-700 dark:border-rose-900/50 dark:hover:bg-rose-950/50 shadow-sm"
+                            title="Delete Material from Database"
+                            onClick={() => setMaterialToDelete(m)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );

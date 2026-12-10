@@ -27,36 +27,6 @@ export interface UserAssignment {
   plants: string[];    // Plant IDs
 }
 
-export const DEFAULT_LOCATIONS: LocationItem[] = [
-  {
-    id: "loc-bhiwadi",
-    name: "Bhiwadi",
-    code: "BHI",
-    state: "Rajasthan",
-    address: "Bhiwadi Industrial Area, Alwar, Rajasthan",
-    description: "PG Electroplast Major Manufacturing Hub",
-    active: true,
-    plants: [
-      {
-        id: "plant-bhi-ngm",
-        name: "NGM Plant",
-        code: "NGM",
-        type: "Fabrication & Manufacturing",
-        description: "NGM Sheet Metal & Fabrication Unit",
-        active: true,
-      },
-      {
-        id: "plant-bhi-pgtl",
-        name: "PGTL Plant",
-        code: "PGTL",
-        type: "Assembly & Production",
-        description: "PGTL High-Precision Production Unit",
-        active: true,
-      },
-    ],
-  },
-];
-
 interface LocationPlantContextType {
   locations: LocationItem[];
   userAssignments: Record<string, UserAssignment>;
@@ -76,6 +46,7 @@ interface LocationPlantContextType {
   deletePlant: (locationId: string, plantId: string) => void;
   getUserLocations: (userEmailOrId?: string | null, role?: string | null) => LocationItem[];
   getUserPlants: (locationId: string, userEmailOrId?: string | null, role?: string | null) => PlantItem[];
+  hasGlobalLocationAccess: (userEmailOrId?: string | null, role?: string | null) => boolean;
   saveUserAssignments: (newAssignments: Record<string, UserAssignment>) => void;
   refreshFromDatabase: () => Promise<void>;
 }
@@ -91,18 +62,9 @@ const DB_LOCATION_ROW_NAME = "__FEMS_LOCATIONS_MASTER__";
 const DB_ASSIGNMENTS_ROW_NAME = "__FEMS_USER_ASSIGNMENTS__";
 
 export function LocationPlantProvider({ children }: { children: ReactNode }) {
-  const defaultAssignment: UserAssignment = {
-    isGlobal: false,
-    locations: ["loc-bhiwadi"],
-    plants: ["plant-bhi-ngm", "plant-bhi-pgtl"],
-  };
-  const defaultSeed: Record<string, UserAssignment> = {
-    "verify.software2040@pgel.in": defaultAssignment,
-  };
-
   // SSR-safe state initializers to eliminate React Hydration error #418
-  const [locations, setLocations] = useState<LocationItem[]>(DEFAULT_LOCATIONS);
-  const [userAssignments, setUserAssignments] = useState<Record<string, UserAssignment>>(defaultSeed);
+  const [locations, setLocations] = useState<LocationItem[]>([]);
+  const [userAssignments, setUserAssignments] = useState<Record<string, UserAssignment>>({});
   const [selectedLocationId, setSelectedLocationIdState] = useState<string>("ALL");
   const [selectedPlantId, setSelectedPlantIdState] = useState<string>("ALL");
 
@@ -112,13 +74,13 @@ export function LocationPlantProvider({ children }: { children: ReactNode }) {
       const savedLoc = localStorage.getItem(STORAGE_KEY_LOCATIONS);
       if (savedLoc) {
         const parsed = JSON.parse(savedLoc);
-        if (Array.isArray(parsed) && parsed.length > 0) setLocations(parsed);
+        if (Array.isArray(parsed)) setLocations(parsed);
       }
       const savedAssign = localStorage.getItem(STORAGE_KEY_ASSIGNMENTS);
       if (savedAssign) {
         const parsed = JSON.parse(savedAssign);
-        if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
-          setUserAssignments((prev) => ({ ...prev, ...parsed }));
+        if (parsed && typeof parsed === "object") {
+          setUserAssignments(parsed);
         }
       }
       const savedSelLoc = localStorage.getItem(STORAGE_KEY_SEL_LOC);
@@ -154,29 +116,22 @@ export function LocationPlantProvider({ children }: { children: ReactNode }) {
         if (locRow && locRow.description) {
           try {
             const parsedLocs = JSON.parse(locRow.description);
-            if (Array.isArray(parsedLocs) && parsedLocs.length > 0) {
+            if (Array.isArray(parsedLocs)) {
               setLocations(parsedLocs);
               if (typeof window !== "undefined") {
                 localStorage.setItem(STORAGE_KEY_LOCATIONS, JSON.stringify(parsedLocs));
               }
-            } else {
-              setLocations(DEFAULT_LOCATIONS);
-              syncLocationsToSupabase(DEFAULT_LOCATIONS);
             }
           } catch (e) {
             console.error("Error parsing locations from Supabase", e);
-            setLocations(DEFAULT_LOCATIONS);
-            syncLocationsToSupabase(DEFAULT_LOCATIONS);
           }
-        } else {
-          syncLocationsToSupabase(DEFAULT_LOCATIONS);
         }
 
         if (assignRow && assignRow.description) {
           try {
             const parsedAssign = JSON.parse(assignRow.description);
             if (parsedAssign && typeof parsedAssign === "object") {
-              setUserAssignments((prev) => ({ ...prev, ...parsedAssign }));
+              setUserAssignments(parsedAssign);
               if (typeof window !== "undefined") {
                 localStorage.setItem(STORAGE_KEY_ASSIGNMENTS, JSON.stringify(parsedAssign));
               }
@@ -184,18 +139,12 @@ export function LocationPlantProvider({ children }: { children: ReactNode }) {
           } catch (e) {
             console.error("Error parsing assignments from Supabase", e);
           }
-        } else if (Object.keys(userAssignments).length > 0) {
-          syncAssignmentsToSupabase(userAssignments);
         }
-      } else {
-        // First time initialization in Supabase
-        syncLocationsToSupabase(DEFAULT_LOCATIONS);
-        if (Object.keys(userAssignments).length > 0) syncAssignmentsToSupabase(userAssignments);
       }
     } catch (err) {
       console.warn("Could not fetch locations & assignments from Supabase", err);
     }
-  }, [userAssignments]);
+  }, []);
 
   // Sync Locations to Supabase (Auth-guarded)
   const syncLocationsToSupabase = async (updatedLocations: LocationItem[]) => {
@@ -334,62 +283,78 @@ export function LocationPlantProvider({ children }: { children: ReactNode }) {
     syncAssignmentsToSupabase(newAssignments);
   };
 
-  // Helper to get allowed locations for a given user (Strict Enforcement)
+  const findUserAssignment = useCallback(
+    (userEmailOrId?: string | null): UserAssignment | undefined => {
+      if (!userEmailOrId) return undefined;
+      const lower = userEmailOrId.toLowerCase().trim();
+      return (
+        userAssignments[userEmailOrId] ||
+        userAssignments[lower] ||
+        Object.entries(userAssignments).find(([k]) => k.toLowerCase().trim() === lower)?.[1]
+      );
+    },
+    [userAssignments],
+  );
+
+  const hasGlobalLocationAccess = useCallback(
+    (userEmailOrId?: string | null, role?: string | null): boolean => {
+      if (role === "it_admin") return true;
+      const assign = findUserAssignment(userEmailOrId);
+      return Boolean(assign?.isGlobal);
+    },
+    [findUserAssignment],
+  );
+
+  // Helper to get allowed locations for a given user (Strict Fail-Closed Enforcement)
   const getUserLocations = useCallback(
     (userEmailOrId?: string | null, role?: string | null): LocationItem[] => {
       if (locations.length === 0) return [];
-      if (!userEmailOrId || role === "it_admin" || userEmailOrId.toLowerCase().includes("software.2040")) {
+      if (role === "it_admin") {
         return locations;
       }
-
-      // Check assignment by email or id
-      const assign =
-        userAssignments[userEmailOrId] ||
-        userAssignments[userEmailOrId.toLowerCase()] ||
-        Object.entries(userAssignments).find(([k]) => k.toLowerCase() === userEmailOrId.toLowerCase())?.[1];
-
-      if (assign) {
-        if (assign.isGlobal) return locations;
-        if (assign.locations && assign.locations.length > 0) {
-          return locations.filter((loc) => assign.locations.includes(loc.id));
-        }
-        // User is configured with 0 locations
+      if (!userEmailOrId || !role) {
         return [];
       }
 
-      // If user has no assignment config at all and is operator, return empty or first location
-      return locations;
+      const assign = findUserAssignment(userEmailOrId);
+      if (!assign) {
+        return [];
+      }
+      if (assign.isGlobal) return locations;
+      if (assign.locations && assign.locations.length > 0) {
+        return locations.filter((loc) => assign.locations.includes(loc.id));
+      }
+      return [];
     },
-    [locations, userAssignments]
+    [locations, findUserAssignment]
   );
 
-  // Helper to get allowed plants for a given location and user (Strict Enforcement)
+  // Helper to get allowed plants for a given location and user (Strict Fail-Closed Enforcement)
   const getUserPlants = useCallback(
     (locationId: string, userEmailOrId?: string | null, role?: string | null): PlantItem[] => {
       const loc = locations.find((l) => l.id === locationId);
       if (!loc || !loc.plants || loc.plants.length === 0) return [];
-      if (!userEmailOrId || role === "it_admin" || userEmailOrId.toLowerCase().includes("software.2040")) {
+      if (role === "it_admin") {
         return loc.plants;
       }
-
-      const assign =
-        userAssignments[userEmailOrId] ||
-        userAssignments[userEmailOrId.toLowerCase()] ||
-        Object.entries(userAssignments).find(([k]) => k.toLowerCase() === userEmailOrId.toLowerCase())?.[1];
-
-      if (assign) {
-        if (assign.isGlobal) return loc.plants;
-        if (assign.plants && assign.plants.length > 0) {
-          // STRICT FILTER: Only return plants explicitly present in user's assigned plant list
-          return loc.plants.filter((p) => assign.plants.includes(p.id));
-        }
-        // User has no plants assigned for this location
+      if (!userEmailOrId || !role) {
         return [];
       }
 
-      return loc.plants;
+      const assign = findUserAssignment(userEmailOrId);
+      if (!assign) {
+        return [];
+      }
+      if (assign.isGlobal) return loc.plants;
+      if (!assign.locations || !assign.locations.includes(locationId)) {
+        return [];
+      }
+      if (assign.plants && assign.plants.length > 0) {
+        return loc.plants.filter((p) => assign.plants.includes(p.id));
+      }
+      return [];
     },
-    [locations, userAssignments]
+    [locations, findUserAssignment]
   );
 
   // Setters with persistent storage
@@ -466,7 +431,7 @@ export function LocationPlantProvider({ children }: { children: ReactNode }) {
     };
     const updated = [...locations, newLoc];
     setLocations(updated);
-    syncToSupabase(updated);
+    syncLocationsToSupabase(updated);
     if (locations.length === 0) {
       setSelectedLocationId(newLoc.id);
     }
@@ -476,13 +441,13 @@ export function LocationPlantProvider({ children }: { children: ReactNode }) {
   const updateLocation = (id: string, updates: Partial<Omit<LocationItem, "id" | "plants">>) => {
     const updated = locations.map((loc) => (loc.id === id ? { ...loc, ...updates } : loc));
     setLocations(updated);
-    syncToSupabase(updated);
+    syncLocationsToSupabase(updated);
   };
 
   const deleteLocation = (id: string) => {
     const updated = locations.filter((loc) => loc.id !== id);
     setLocations(updated);
-    syncToSupabase(updated);
+    syncLocationsToSupabase(updated);
     if (selectedLocationId === id) {
       setSelectedLocationId("ALL");
     }
@@ -499,7 +464,7 @@ export function LocationPlantProvider({ children }: { children: ReactNode }) {
       loc.id === locationId ? { ...loc, plants: [...loc.plants, newPlant] } : loc
     );
     setLocations(updated);
-    syncToSupabase(updated);
+    syncLocationsToSupabase(updated);
     if (selectedPlantId === "ALL") {
       setSelectedPlantId(newPlant.id);
     }
@@ -516,7 +481,7 @@ export function LocationPlantProvider({ children }: { children: ReactNode }) {
         : loc
     );
     setLocations(updated);
-    syncToSupabase(updated);
+    syncLocationsToSupabase(updated);
   };
 
   const deletePlant = (locationId: string, plantId: string) => {
@@ -526,7 +491,7 @@ export function LocationPlantProvider({ children }: { children: ReactNode }) {
         : loc
     );
     setLocations(updated);
-    syncToSupabase(updated);
+    syncLocationsToSupabase(updated);
     if (selectedPlantId === plantId) {
       setSelectedPlantId("ALL");
     }
@@ -553,6 +518,7 @@ export function LocationPlantProvider({ children }: { children: ReactNode }) {
         deletePlant,
         getUserLocations,
         getUserPlants,
+        hasGlobalLocationAccess,
         saveUserAssignments,
         refreshFromDatabase: fetchFromSupabase,
       }}

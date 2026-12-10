@@ -16,10 +16,15 @@ import { useLocationPlant } from "@/lib/location-context";
 import { useRole, roleLabel } from "@/hooks/useRole";
 import { parseLocationFromRemarks } from "@/routes/_authenticated/purchase";
 import { MapPin, ShieldCheck } from "lucide-react";
+import { RequireRole } from "@/components/require-role";
 
 export const Route = createFileRoute("/_authenticated/inventory")({
   head: () => ({ meta: [{ title: "Inventory — FEMS" }] }),
-  component: InventoryPage,
+  component: () => (
+    <RequireRole allowedRoles={["it_admin", "hod"]}>
+      <InventoryPage />
+    </RequireRole>
+  ),
 });
 
 function InventoryPage() {
@@ -28,7 +33,7 @@ function InventoryPage() {
   const [viewMode, setViewMode] = useState<"units" | "weight">("units");
   const [selectedMaterial, setSelectedMaterial] = useState<any | null>(null);
 
-  const { locations, selectedLocationId, selectedPlantId, activeLocation, activePlant, getUserLocations } = useLocationPlant();
+  const { locations, selectedLocationId, selectedPlantId, activeLocation, activePlant, getUserLocations, getUserPlants, hasGlobalLocationAccess } = useLocationPlant();
 
   const userQuery = useQuery({
     queryKey: ["auth_user"],
@@ -36,6 +41,7 @@ function InventoryPage() {
   });
   const user = userQuery.data;
   const { data: role } = useRole(user?.id, user?.email);
+  const hasGlobal = hasGlobalLocationAccess(user?.email, role);
 
   const userLocations = useMemo(() => {
     return getUserLocations(user?.email, role);
@@ -44,6 +50,10 @@ function InventoryPage() {
   const allowedLocationIds = useMemo(() => {
     return new Set(userLocations.map((l) => l.id));
   }, [userLocations]);
+
+  const allowedPlantIds = useMemo(() => {
+    return new Set(userLocations.flatMap((l) => getUserPlants(l.id, user?.email, role).map((p) => p.id)));
+  }, [userLocations, getUserPlants, user?.email, role]);
 
   // Main inventory query directly from Supabase inventory_view with fallback to materials table
   const inv = useQuery({
@@ -103,41 +113,46 @@ function InventoryPage() {
   const rawList = inv.data ?? [];
 
   // Determine if location filtering should be applied
-  const isLocationFiltered = selectedLocationId !== "ALL" || selectedPlantId !== "ALL" || (role === "operator" && allowedLocationIds.size > 0 && selectedLocationId === "ALL");
-  const targetLocationId = selectedLocationId !== "ALL" ? selectedLocationId : (role === "operator" && userLocations[0]?.id ? userLocations[0].id : null);
+  const isLocationFiltered = !hasGlobal || selectedLocationId !== "ALL" || selectedPlantId !== "ALL";
 
   const itemsWithWeight = useMemo(() => {
-    // If location filter is active, aggregate purchases and consumptions per material for that location
+    // If location filter or restricted scope is active, aggregate purchases and consumptions per material
     const locPurchasedMap: Record<string, number> = {};
     const locConsumedMap: Record<string, number> = {};
 
-    if (isLocationFiltered && targetLocationId) {
+    if (isLocationFiltered) {
       const poRows = locationPOs.data ?? [];
       poRows.forEach((p: any) => {
         const locInfo = parseLocationFromRemarks(p.remarks, locations);
-        if (locInfo.locationId === targetLocationId) {
-          if (selectedPlantId === "ALL" || locInfo.plantId === selectedPlantId) {
-            const matId = p.material_id;
-            const invs = Array.isArray(p.purchase_invoices) ? p.purchase_invoices : [];
-            const rQty = invs.reduce((s: number, invItem: any) => s + Number(invItem.received_quantity || 0), 0);
-            locPurchasedMap[matId] = (locPurchasedMap[matId] || 0) + rQty;
-          }
+        if (!hasGlobal) {
+          if (!locInfo.locationId || !allowedLocationIds.has(locInfo.locationId)) return;
+          if (locInfo.plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(locInfo.plantId)) return;
         }
+        if (selectedLocationId !== "ALL" && locInfo.locationId !== selectedLocationId) return;
+        if (selectedPlantId !== "ALL" && locInfo.plantId !== selectedPlantId) return;
+
+        const matId = p.material_id;
+        const invs = Array.isArray(p.purchase_invoices) ? p.purchase_invoices : [];
+        const rQty = invs.reduce((s: number, invItem: any) => s + Number(invItem.received_quantity || 0), 0);
+        locPurchasedMap[matId] = (locPurchasedMap[matId] || 0) + rQty;
       });
 
       const fabRows = locationFabs.data ?? [];
       fabRows.forEach((f: any) => {
         const locInfo = parseLocationFromRemarks(f.remarks, locations);
-        if (locInfo.locationId === targetLocationId) {
-          if (selectedPlantId === "ALL" || locInfo.plantId === selectedPlantId) {
-            const fmList = Array.isArray(f.fabrication_materials) ? f.fabrication_materials : [];
-            fmList.forEach((fm: any) => {
-              const matId = fm.material_id;
-              const cQty = Number(fm.total_quantity || 0);
-              locConsumedMap[matId] = (locConsumedMap[matId] || 0) + cQty;
-            });
-          }
+        if (!hasGlobal) {
+          if (!locInfo.locationId || !allowedLocationIds.has(locInfo.locationId)) return;
+          if (locInfo.plantId && allowedPlantIds.size > 0 && !allowedPlantIds.has(locInfo.plantId)) return;
         }
+        if (selectedLocationId !== "ALL" && locInfo.locationId !== selectedLocationId) return;
+        if (selectedPlantId !== "ALL" && locInfo.plantId !== selectedPlantId) return;
+
+        const fmList = Array.isArray(f.fabrication_materials) ? f.fabrication_materials : [];
+        fmList.forEach((fm: any) => {
+          const matId = fm.material_id;
+          const cQty = Number(fm.total_quantity || 0);
+          locConsumedMap[matId] = (locConsumedMap[matId] || 0) + cQty;
+        });
       });
     }
 
@@ -149,7 +164,7 @@ function InventoryPage() {
       let consumedQty = Number(r.total_consumed ?? 0);
       let stockQty = Number(r.current_stock ?? 0);
 
-      if (isLocationFiltered && targetLocationId && r.material_id) {
+      if (isLocationFiltered && r.material_id) {
         purchasedQty = locPurchasedMap[r.material_id] ?? 0;
         consumedQty = locConsumedMap[r.material_id] ?? 0;
         stockQty = Math.max(0, purchasedQty - consumedQty);
@@ -176,7 +191,7 @@ function InventoryPage() {
         status: isLocationFiltered ? computedStatus : (r.status || computedStatus),
       };
     });
-  }, [rawList, isLocationFiltered, targetLocationId, selectedPlantId, locationPOs.data, locationFabs.data, locations]);
+  }, [rawList, isLocationFiltered, hasGlobal, allowedLocationIds, allowedPlantIds, selectedLocationId, selectedPlantId, locationPOs.data, locationFabs.data, locations]);
 
   // Summary Metrics
   const totalItems = itemsWithWeight.length;

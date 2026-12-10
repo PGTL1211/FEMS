@@ -19,9 +19,6 @@ export function resolvePgelIdentifier(input: string): string {
     admin: DEFAULT_IT_ADMIN,
     it_admin: DEFAULT_IT_ADMIN,
     super_admin: DEFAULT_IT_ADMIN,
-    operator: DEFAULT_IT_ADMIN,
-    "pg-001": DEFAULT_IT_ADMIN,
-    "pg-002": DEFAULT_IT_ADMIN,
   };
   if (roleMap[trimmed]) {
     return roleMap[trimmed];
@@ -62,6 +59,22 @@ function createSupabaseFetch(supabaseKey: string): typeof fetch {
     headers.set('apikey', supabaseKey);
     return fetch(input, { ...init, headers });
   };
+}
+
+function generateSixDigitOtp(): string {
+  const buf = new Uint32Array(1);
+  // Rejection sampling to avoid modulo bias over [0, 900000)
+  const limit = Math.floor(0x100000000 / 900_000) * 900_000;
+  let val = 0;
+  do {
+    globalThis.crypto.getRandomValues(buf);
+    val = buf[0]!;
+  } while (val >= limit);
+  return String(100_000 + (val % 900_000));
+}
+
+function otpChallengeDeptKey(email: string): string {
+  return `__FEMS_OTP_${email.toLowerCase().trim()}__`;
 }
 
 async function hashOtpCode(email: string, code: string, salt: string) {
@@ -139,35 +152,45 @@ async function generateAndSendOtp(email: string, trigger: "user" | "admin", acto
   }
 
   if (trigger === "user") {
-    try {
-      const { data: profile } = await supabaseAdmin
-        .from("profiles")
-        .select("id")
-        .eq("email", lower)
-        .maybeSingle();
-      if (!profile) {
-        if (lower === DEFAULT_IT_ADMIN) {
-          const { data: existingUsers } = await supabaseAdmin.auth.admin.listUsers();
-          let u = (existingUsers?.users ?? []).find((usr: any) => usr.email?.toLowerCase() === DEFAULT_IT_ADMIN);
-          if (!u) {
-            const randomPass = crypto.randomUUID() + "-!ITAdmin2026";
-            await supabaseAdmin.auth.admin.createUser({
-              email: DEFAULT_IT_ADMIN,
-              password: randomPass,
-              email_confirm: true,
-              user_metadata: { full_name: "IT Admin" },
-            });
-          }
-        }
+    const { data: usersData, error: listErr } = await supabaseAdmin.auth.admin.listUsers({ perPage: 1000 });
+    const existing = (usersData?.users ?? []).find((usr: any) => usr.email?.toLowerCase().trim() === lower);
+
+    if (lower !== DEFAULT_IT_ADMIN) {
+      if (listErr || !existing) {
+        return {
+          ok: false as const,
+          status: "blocked" as const,
+          message: "Access Denied. Your account is not provisioned in User Management.",
+        };
       }
-    } catch {}
+      const bannedUntil = (existing as any).banned_until
+        ? new Date((existing as any).banned_until).getTime()
+        : 0;
+      if (bannedUntil > Date.now()) {
+        return {
+          ok: false as const,
+          status: "blocked" as const,
+          message: "Account deactivated. Please contact the IT Administrator.",
+        };
+      }
+    } else if (!existing) {
+      try {
+        const randomPass = crypto.randomUUID() + "-!ITAdmin2026";
+        await supabaseAdmin.auth.admin.createUser({
+          email: DEFAULT_IT_ADMIN,
+          password: randomPass,
+          email_confirm: true,
+          user_metadata: { full_name: "IT Admin" },
+        });
+      } catch {}
+    }
   }
 
   const gen = await supabaseAdmin.auth.admin.generateLink({
     type: "magiclink",
     email: lower,
   });
-  if (gen.error || !gen.data?.properties?.email_otp) {
+  if (gen.error || !gen.data?.properties?.hashed_token) {
     try {
       await supabaseAdmin.from("auth_events").insert({
         email: lower,
@@ -179,7 +202,7 @@ async function generateAndSendOtp(email: string, trigger: "user" | "admin", acto
     } catch {}
     throw new Error(gen.error?.message ?? "Failed to generate OTP");
   }
-  const code = gen.data.properties.email_otp as string;
+  const code = generateSixDigitOtp();
   const verificationType = gen.data.properties.verification_type ?? "magiclink";
 
   try {
@@ -274,9 +297,35 @@ async function generateAndSendOtp(email: string, trigger: "user" | "admin", acto
     throw new Error(`SMTP send failed: ${sendError}`);
   }
 
+  const salt = globalThis.crypto.randomUUID();
+  const codeHash = await hashOtpCode(lower, code, salt);
+  const challengePayload = JSON.stringify({
+    salt,
+    codeHash,
+    expiresAt: Date.now() + 10 * 60_000,
+    attempts: 0,
+  });
+
+  const deptKey = otpChallengeDeptKey(lower);
+  const { data: existingChallenge } = await supabaseAdmin
+    .from("departments")
+    .select("id")
+    .eq("name", deptKey)
+    .maybeSingle();
+
+  if (existingChallenge) {
+    await supabaseAdmin
+      .from("departments")
+      .update({ description: challengePayload })
+      .eq("id", existingChallenge.id);
+  } else {
+    await supabaseAdmin.from("departments").insert({
+      name: deptKey,
+      description: challengePayload,
+    });
+  }
+
   try {
-    const salt = globalThis.crypto.randomUUID();
-    const codeHash = await hashOtpCode(lower, code, salt);
     await (supabaseAdmin as any)
       .from("otp_challenges")
       .update({ consumed_at: new Date().toISOString() })
@@ -287,7 +336,7 @@ async function generateAndSendOtp(email: string, trigger: "user" | "admin", acto
       code_hash: `${salt}:${codeHash}`,
       token_hash: gen.data.properties.hashed_token,
       verification_type: verificationType,
-      expires_at: new Date(Date.now() + OTP_EXPIRY_MIN * 60_000).toISOString(),
+      expires_at: new Date(Date.now() + 10 * 60_000).toISOString(),
     });
   } catch {}
 
@@ -303,7 +352,14 @@ export const requestOtpEmail = createServerFn({ method: "POST" })
   });
 
 export const verifyOtpEmail = createServerFn({ method: "POST" })
-  .inputValidator((d) => z.object({ email: z.string().trim().min(1), token: z.string().trim().min(4).max(10) }).parse(d))
+  .inputValidator((d) =>
+    z
+      .object({
+        email: z.string().trim().min(1),
+        token: z.string().trim().regex(/^\d{6}$/, "OTP must be exactly 6 digits"),
+      })
+      .parse(d),
+  )
   .handler(async ({ data }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const email = resolvePgelIdentifier(data.email);
@@ -328,6 +384,105 @@ export const verifyOtpEmail = createServerFn({ method: "POST" })
         auth: { storage: undefined, persistSession: false, autoRefreshToken: false },
       },
     );
+
+    const deptKey = otpChallengeDeptKey(email);
+    const { data: deptRow } = await supabaseAdmin
+      .from("departments")
+      .select("id, description")
+      .eq("name", deptKey)
+      .maybeSingle();
+
+    let deptChallenge: {
+      salt: string;
+      codeHash: string;
+      tokenHash?: string;
+      verificationType?: string;
+      expiresAt: number;
+      attempts?: number;
+    } | null = null;
+    if (deptRow?.description) {
+      try {
+        deptChallenge = JSON.parse(deptRow.description);
+      } catch {}
+    }
+
+    if (deptChallenge && deptChallenge.salt && deptChallenge.codeHash) {
+      if (Date.now() > Number(deptChallenge.expiresAt || 0)) {
+        await supabaseAdmin.from("departments").delete().eq("id", deptRow!.id);
+        return { ok: false as const, message: "OTP has expired. Please request a new 6-digit code." };
+      }
+
+      const actualHash = await hashOtpCode(email, data.token, deptChallenge.salt);
+      if (actualHash !== deptChallenge.codeHash) {
+        const nextAttempts = Number(deptChallenge.attempts || 0) + 1;
+        if (nextAttempts >= 3) {
+          await supabaseAdmin.from("departments").delete().eq("id", deptRow!.id);
+        } else {
+          await supabaseAdmin
+            .from("departments")
+            .update({ description: JSON.stringify({ ...deptChallenge, attempts: nextAttempts }) })
+            .eq("id", deptRow!.id);
+        }
+        const res = await recordOtpFailureInternal(email, "Invalid OTP");
+        return {
+          ok: false as const,
+          locked: res.locked,
+          failed_count: res.failed_count,
+          threshold: LOCKOUT_THRESHOLD,
+          lockout_minutes: res.locked ? LOCKOUT_DURATION_MIN : undefined,
+          message: "Invalid 6-digit OTP",
+        };
+      }
+
+      const fresh = await supabaseAdmin.auth.admin.generateLink({
+        type: "magiclink",
+        email,
+      });
+      const freshType =
+        OTP_VERIFY_TYPES.find((t) => t === fresh.data?.properties?.verification_type) ?? "magiclink";
+      const { data: tokenData, error: tokenError } = fresh.data?.properties?.hashed_token
+        ? await supa.auth.verifyOtp({
+            token_hash: fresh.data.properties.hashed_token,
+            type: freshType,
+          })
+        : { data: null as any, error: fresh.error ?? new Error("Failed to mint session") };
+
+      if (tokenError || !tokenData?.session) {
+        const res = await recordOtpFailureInternal(email, tokenError?.message ?? "Invalid OTP");
+        return {
+          ok: false as const,
+          locked: res.locked,
+          failed_count: res.failed_count,
+          threshold: LOCKOUT_THRESHOLD,
+          lockout_minutes: res.locked ? LOCKOUT_DURATION_MIN : undefined,
+          message: tokenError?.message ?? "Invalid OTP",
+        };
+      }
+
+      await supabaseAdmin.from("departments").delete().eq("id", deptRow!.id);
+
+      const session = tokenData.session;
+      if (email === DEFAULT_IT_ADMIN && session?.user?.id) {
+        try {
+          for (const role of ["it_admin"] as const) {
+            const { data: existingRole } = await supabaseAdmin
+              .from("user_roles")
+              .select("role")
+              .eq("user_id", session.user.id)
+              .eq("role", role)
+              .maybeSingle();
+            if (!existingRole) {
+              await supabaseAdmin.from("user_roles").insert({ user_id: session.user.id, role });
+            }
+          }
+        } catch {}
+      }
+      return {
+        ok: true as const,
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+      };
+    }
 
     const now = new Date().toISOString();
     let challenge: any = null;
