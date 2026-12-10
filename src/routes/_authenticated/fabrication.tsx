@@ -1221,7 +1221,11 @@ export function FabricationPage() {
                                 {formWeightAudit.isAlert ? (
                                   <>
                                     <AlertTriangle className="h-5 w-5 text-rose-600 shrink-0 animate-pulse" />
-                                    <span>🚨 WEIGHT DISCREPANCY ALERT! Exceeds ±{toleranceFactor}% tolerance</span>
+                                    <span>
+                                      {formWeightAudit.status === "underweight"
+                                        ? `🚨 UNDERWEIGHT ALERT! Below -${toleranceFactor}% tolerance`
+                                        : `🚨 OVERWEIGHT ALERT! Exceeds +${toleranceFactor}% tolerance`}
+                                    </span>
                                   </>
                                 ) : (
                                   <>
@@ -1256,7 +1260,11 @@ export function FabricationPage() {
                                   <span>⚠️ Discrepancy Reason / Justification Required *</span>
                                 </Label>
                                 <Input
-                                  placeholder="e.g. Heavier gauge 2.0mm pipes used; reinforced gusset plates welded"
+                                  placeholder={
+                                    formWeightAudit.status === "underweight"
+                                      ? "e.g. Thinner gauge pipe used; fewer joints/end caps; trimmed length"
+                                      : "e.g. Heavier gauge 2.0mm pipes used; reinforced gusset plates welded"
+                                  }
                                   value={discrepancyReason}
                                   onChange={(e) => setDiscrepancyReason(e.target.value)}
                                   className="bg-white dark:bg-slate-900 border-rose-400 font-medium text-xs"
