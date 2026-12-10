@@ -190,13 +190,17 @@ async function generateAndSendOtp(email: string, trigger: "user" | "admin", acto
     typeof navigator !== "undefined" &&
     typeof (navigator as any).userAgent === "string" &&
     (navigator as any).userAgent.includes("Cloudflare-Workers");
-  // Dedicated Office 365 Service Account for PG GROUP FEMS
-  const smtpHost = "smtp.office365.com";
-  const smtpUser = "verify.software2040@pgel.in";
-  const smtpPass = "fmdrdczrxkpjrbsv";
-  const fromName = "PG GROUP FEMS Verification";
-  const fromAddr = "verify.software2040@pgel.in";
-  const port = 587;
+  const smtpHost = process.env.SMTP_HOST?.trim() || "smtp.office365.com";
+  const smtpUser = process.env.SMTP_USER?.trim() || "";
+  const smtpPass = process.env.SMTP_PASS ?? "";
+  const fromName = process.env.SMTP_FROM_NAME?.trim() || "PG GROUP FEMS Verification";
+  const fromAddr = process.env.SMTP_FROM?.trim() || smtpUser;
+  const parsedPort = Number(process.env.SMTP_PORT || 587);
+  const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 587;
+
+  if (!smtpUser || !smtpPass) {
+    throw new Error("SMTP configuration is incomplete: SMTP_USER and SMTP_PASS must be set.");
+  }
 
   let sendStatus: "sent" | "failed" = "sent";
   let sendError: string | null = null;
@@ -207,8 +211,8 @@ async function generateAndSendOtp(email: string, trigger: "user" | "admin", acto
       const mailer = await WorkerMailer.connect({
         host: smtpHost,
         port,
-        secure: false,
-        startTls: true,
+        secure: port === 465,
+        startTls: port !== 465,
         credentials: {
           username: smtpUser,
           password: smtpPass,
@@ -226,8 +230,8 @@ async function generateAndSendOtp(email: string, trigger: "user" | "admin", acto
     } else {
       const transporter = nodemailer.createTransport({
         host: smtpHost,
-        port: 587,
-        secure: false, // 587 STARTTLS
+        port,
+        secure: port === 465, // 587 STARTTLS, 465 SMTPS
         auth: {
           user: smtpUser,
           pass: smtpPass,
